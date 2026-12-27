@@ -4,16 +4,16 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 1. Correctness
 
-- [ ] 8080 simulator with cycle counts in `test/`, so tests check computed results
-- [ ] Word `=` / `<>` compare both bytes
-- [ ] `/`, `MOD` and wide literals keep word precision when the target is a byte
-- [ ] Nested calls (`AD(1, AD(2,3))`) no longer overwrite argument slots
-- [ ] Several `REGS` arguments no longer overwrite each other
-- [ ] Mixed-width multiple assignment stores each target at its own width
-- [ ] `DO I = 0 TO 255` ends when the counter wraps
-- [ ] Every symbol gets a unique asm label (labels, locals, runtime helpers)
-- [ ] `$` inside identifiers and numbers is ignored; malformed numbers are errors
-- [ ] Recursion is a compile error until `REENTRANT` exists
+- [x] 8080 simulator with cycle counts in `test/`, so tests check computed results
+- [x] Word `=` / `<>` compare both bytes
+- [x] `/`, `MOD` and wide literals keep word precision when the target is a byte
+- [x] Nested calls (`AD(1, AD(2,3))`) no longer overwrite argument slots
+- [x] Several `REGS` arguments no longer overwrite each other
+- [x] Mixed-width multiple assignment stores each target at its own width
+- [x] `DO I = 0 TO 255` ends when the counter wraps
+- [x] Every symbol gets a unique asm label (labels, locals, runtime helpers)
+- [x] `$` inside identifiers and numbers is ignored; malformed numbers are errors
+- [x] Recursion is a compile error until `REENTRANT` exists
 
 ## 2. Faster, smaller code
 

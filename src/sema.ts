@@ -34,6 +34,7 @@ export class Scope {
         this.table.set(name, sym);
         return null;
     }
+    symbols(): Iterable<Sym> { return this.table.values(); }
     lookupLocal(name: string): Sym | undefined { return this.table.get(name); }
     lookup(name: string): Sym | undefined {
         return this.table.get(name) ?? this.parent?.lookup(name);
@@ -46,6 +47,8 @@ export type Resolution = {
     symOf: Map<Expr | LValue, Sym>;
     typeOf: Map<Expr, ResolvedType>;
     sigOf: Map<Proc, ProcSig>;
+    // Direct calls made by each procedure; the key null is the main program.
+    calls: Map<Proc | null, Map<Proc, Pos>>;
 };
 
 export class SemaError extends Error {
@@ -61,6 +64,7 @@ export function analyze(program: Program): Resolution {
         symOf: new Map(),
         typeOf: new Map(),
         sigOf: new Map(),
+        calls: new Map(),
     };
     const a = new Analyzer(res);
     a.program(program);
@@ -68,11 +72,36 @@ export function analyze(program: Program): Resolution {
 }
 
 class Analyzer {
+    private caller: Proc | null = null;
+
     constructor(private readonly res: Resolution) {}
 
     program(p: Program): void {
         this.hoistDecls(p.items, this.res.global, "global");
         for (const item of p.items) this.walkItem(item, this.res.global);
+        this.rejectRecursion();
+    }
+
+    private recordCall(callee: Proc, pos: Pos): void {
+        let edges = this.res.calls.get(this.caller);
+        if (!edges) this.res.calls.set(this.caller, edges = new Map());
+        if (!edges.has(callee)) edges.set(callee, pos);
+    }
+
+    // Parameters and locals are static, so a recursive call would overwrite
+    // the caller's own variables.
+    private rejectRecursion(): void {
+        for (const [caller, edges] of this.res.calls) {
+            if (!caller) continue;
+            for (const [callee, pos] of edges) {
+                if (!canReach(this.res, callee, caller)) continue;
+                const how = callee === caller ? "" : ` through '${callee.name}'`;
+                throw new SemaError(
+                    `procedure '${caller.name}' calls itself${how}; recursion needs REENTRANT, which is not supported`,
+                    pos,
+                );
+            }
+        }
     }
 
     private hoistDecls(items: Item[], scope: Scope, storage: Storage): void {
@@ -80,7 +109,7 @@ class Analyzer {
             if (item.kind === "decl") {
                 this.defineVar(item, scope, item.at !== undefined ? "absolute" : storage);
             } else if (item.kind === "proc") this.defineProc(item, scope);
-            else if (item.kind === "label") this.defineLabel(item.name, item.pos, scope);
+            else this.hoistLabels(item, scope);
         }
     }
 
@@ -93,11 +122,27 @@ class Analyzer {
     }
 
     private defineLabel(name: string, pos: Pos, scope: Scope): void {
-        const existing = scope.lookupLocal(name);
-        if (existing && existing.kind !== "label") {
-            throw new SemaError(`label '${name}' conflicts with existing declaration`, pos);
+        const existing = scope.define(name, { kind: "label", name, pos });
+        if (existing?.kind === "label") throw new SemaError(`duplicate label '${name}'`, pos);
+        if (existing) throw new SemaError(`label '${name}' conflicts with existing declaration`, pos);
+    }
+
+    // Labels belong to the enclosing procedure (or the main program), however
+    // deeply they are nested in DO blocks.
+    private hoistLabels(s: Item, scope: Scope): void {
+        switch (s.kind) {
+            case "label": this.defineLabel(s.name, s.pos, scope); return;
+            case "if":
+                this.hoistLabels(s.then, scope);
+                if (s.else) this.hoistLabels(s.else, scope);
+                return;
+            case "do": case "while": case "iter":
+                for (const it of s.body) this.hoistLabels(it, scope);
+                return;
+            case "case":
+                for (const c of s.cases) this.hoistLabels(c, scope);
+                return;
         }
-        if (!existing) scope.define(name, { kind: "label", name, pos });
     }
 
     private defineProc(proc: Proc, parent: Scope): void {
@@ -131,10 +176,10 @@ class Analyzer {
             }
         }
         for (const item of proc.body) {
-            if (item.kind === "label") this.defineLabel(item.name, item.pos, procScope);
-            else if (item.kind === "proc") {
+            if (item.kind === "proc") {
                 throw new SemaError(`nested procedures not supported in v0`, item.pos);
             }
+            this.hoistLabels(item, procScope);
         }
 
         const sig: ProcSig = proc.returnType
@@ -148,8 +193,10 @@ class Analyzer {
             const seen = new Set<string>();
             for (let i = 0; i < proc.regs.length; i++) {
                 const r = proc.regs[i]!;
-                if (seen.has(r)) throw new SemaError(`duplicate register '${r}' in REGS for '${proc.name}'`, proc.pos);
-                seen.add(r);
+                for (const half of r) {
+                    if (seen.has(half)) throw new SemaError(`duplicate register '${half}' in REGS for '${proc.name}'`, proc.pos);
+                    seen.add(half);
+                }
                 const pk = paramKinds[i]!;
                 if (pk === "byte") {
                     if (!byteRegs.has(r)) throw new SemaError(`register '${r}' is not valid for BYTE parameter '${proc.params[i]}'`, proc.pos);
@@ -173,6 +220,7 @@ class Analyzer {
         if (item.kind === "proc") {
             const inner = this.res.scopeOf.get(item);
             if (!inner) throw new Error("internal: proc scope missing");
+            this.caller = item;
             for (const bodyItem of item.body) {
                 if (bodyItem.kind === "decl") {
                     if (bodyItem.initial) {
@@ -182,6 +230,7 @@ class Analyzer {
                 }
                 this.walkStmt(bodyItem as Stmt, inner, item);
             }
+            this.caller = null;
             return;
         }
         this.walkStmt(item, scope, null);
@@ -240,6 +289,7 @@ class Analyzer {
                         s.pos,
                     );
                 }
+                this.recordCall(sym.proc, s.pos);
                 for (const a of s.args) this.typeExpr(a, scope);
                 return;
             }
@@ -312,6 +362,7 @@ class Analyzer {
                         throw new SemaError(`procedure '${e.name}' expects arguments`, e.pos);
                     }
                     if (!sym.sig.return) throw new SemaError(`typeless procedure '${e.name}' has no value`, e.pos);
+                    this.recordCall(sym.proc, e.pos);
                     return { kind: sym.sig.return };
                 }
                 return toResolved(sym.decl.type);
@@ -350,6 +401,7 @@ class Analyzer {
                         e.pos,
                     );
                 }
+                this.recordCall(sym.proc, e.pos);
                 for (const a of e.args) this.typeExpr(a, scope);
                 if (!sym.sig.return) throw new SemaError(`typeless procedure '${e.name}' has no value`, e.pos);
                 return { kind: sym.sig.return };
@@ -392,6 +444,17 @@ class Analyzer {
             }
         }
     }
+}
+
+// True if calling `from` can end up running `to` (a procedure reaches itself).
+export function canReach(res: Resolution, from: Proc, to: Proc, seen = new Set<Proc>()): boolean {
+    if (from === to) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    for (const next of res.calls.get(from)?.keys() ?? []) {
+        if (canReach(res, next, to, seen)) return true;
+    }
+    return false;
 }
 
 function scalarOf(t: PlmType, pos: Pos, allowScalarOnly: boolean): ScalarKind {

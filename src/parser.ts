@@ -52,6 +52,13 @@ class Parser {
         return t;
     }
 
+    private numValue(t: Token): number {
+        const v = t.value;
+        if (v === undefined || Number.isNaN(v)) throw new ParseError(`malformed number '${t.text}'`, t.pos);
+        if (v > 0xffff) throw new ParseError(`number '${t.text}' does not fit in 16 bits`, t.pos);
+        return v;
+    }
+
     program(): Program {
         const pos = this.at().pos;
         const items: Item[] = [];
@@ -96,7 +103,7 @@ class Parser {
             if (this.isKw("AT")) {
                 if (at !== undefined) throw new ParseError(`duplicate AT`, this.at().pos);
                 this.eatKw("AT");
-                at = this.parseAtAddress(procKw.pos);
+                at = this.parseAtAddress();
             } else {
                 if (regs !== undefined) throw new ParseError(`duplicate REGS`, this.at().pos);
                 this.eatKw("REGS");
@@ -172,7 +179,7 @@ class Parser {
         let at: number | undefined;
         if (this.isKw("AT")) {
             this.eatKw("AT");
-            at = this.parseAtAddress(kw.pos);
+            at = this.parseAtAddress();
             if (names.length > 1) {
                 throw new ParseError(
                     `AT not allowed with multi-name DECLARE; declare names separately`,
@@ -229,15 +236,14 @@ class Parser {
         return name as import("./ast.ts").ParamReg;
     }
 
-    private parseAtAddress(errPos: Pos): number {
+    private parseAtAddress(): number {
         let hadParen = false;
         if (this.isPunct("(")) { this.eatPunct("("); hadParen = true; }
         const t = this.at();
         if (t.kind !== "number") throw new ParseError(`AT address must be a numeric literal`, t.pos);
         this.i++;
         if (hadParen) this.eatPunct(")");
-        if (t.value === undefined) throw new ParseError(`AT address missing value`, errPos);
-        return t.value;
+        return this.numValue(t);
     }
 
     private typeSpec(): PlmType {
@@ -255,7 +261,7 @@ class Parser {
             if (size.kind !== "number") throw new ParseError(`array size must be a numeric literal`, size.pos);
             this.i++;
             this.eatPunct(")");
-            return { kind: "array", element, size: size.value! };
+            return { kind: "array", element, size: this.numValue(size) };
         }
         return { kind: element };
     }
@@ -489,7 +495,7 @@ class Parser {
 
     private primary(): Expr {
         const t = this.at();
-        if (t.kind === "number") { this.i++; return { kind: "num", value: t.value!, pos: t.pos }; }
+        if (t.kind === "number") { this.i++; return { kind: "num", value: this.numValue(t), pos: t.pos }; }
         if (t.kind === "string") { this.i++; return { kind: "str", value: t.text, pos: t.pos }; }
         if (this.isPunct(".")) {
             const dot = this.at();

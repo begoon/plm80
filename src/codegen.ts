@@ -1,8 +1,9 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, BinOp, Decl, Expr, Item, LValue, PlmType, Proc, Program, Stmt,
+    AssignStmt, BinOp, Decl, Expr, LValue, ParamReg, Proc, Program, Stmt,
 } from "./ast.ts";
-import type { Resolution, Sym } from "./sema.ts";
+import { Labels } from "./labels.ts";
+import { canReach, type Resolution, type Sym } from "./sema.ts";
 import { RUNTIME } from "./runtime.ts";
 
 export type CodegenOptions = {
@@ -28,12 +29,15 @@ class Codegen {
     private topDecls: Decl[] = [];
     private currentProc: Proc | null = null;
     private usedRuntime = new Set<string>();
+    private readonly labels: Labels;
 
     constructor(
         private readonly program: Program,
         private readonly res: Resolution,
         private readonly opts: CodegenOptions,
-    ) {}
+    ) {
+        this.labels = new Labels(program, res);
+    }
 
     run(): string {
         const origin = this.opts.origin ?? 0x0100;
@@ -73,9 +77,9 @@ class Codegen {
         const equs: { label: string; addr: number }[] = [];
         for (const item of this.program.items) {
             if (item.kind === "decl" && item.at !== undefined) {
-                equs.push({ label: dataLabel(item.name), addr: item.at });
+                equs.push({ label: this.labels.ofDecl(item), addr: item.at });
             } else if (item.kind === "proc" && item.at !== undefined) {
-                equs.push({ label: procLabel(item.name), addr: item.at });
+                equs.push({ label: this.labels.ofProc(item), addr: item.at });
             }
         }
         if (equs.length === 0) return;
@@ -85,7 +89,7 @@ class Codegen {
 
     private emitProc(proc: Proc): void {
         this.currentProc = proc;
-        this.line(`${procLabel(proc.name)}:`);
+        this.line(`${this.labels.ofProc(proc)}:`);
         for (const item of proc.body) {
             if (item.kind === "decl" || item.kind === "proc") continue;
             this.emitStmt(item);
@@ -105,10 +109,8 @@ class Codegen {
 
     private emitData(): void {
         this.line(`; --- data ---`);
-        const seen = new Set<string>();
-        const emitDecl = (d: Decl, labelName: string): void => {
-            if (seen.has(labelName)) return;
-            seen.add(labelName);
+        const emitDecl = (d: Decl): void => {
+            const labelName = this.labels.ofDecl(d);
             if (d.at !== undefined) return;
             const t = d.type;
             if (t.kind === "byte") {
@@ -156,12 +158,12 @@ class Codegen {
             }
         };
 
-        for (const d of this.topDecls) emitDecl(d, dataLabel(d.name));
+        for (const d of this.topDecls) emitDecl(d);
         for (const proc of this.procs) {
             if (proc.regs) continue;
             for (const item of proc.body) {
                 if (item.kind !== "decl") continue;
-                emitDecl(item, localLabel(proc.name, item.name));
+                emitDecl(item);
             }
         }
     }
@@ -182,7 +184,7 @@ class Codegen {
     private emitStmt(s: Stmt): void {
         switch (s.kind) {
             case "null": return;
-            case "label": this.line(`${userLabel(s.name)}:`); return;
+            case "label": this.line(`${this.userLabel(s.name, s.pos)}:`); return;
             case "assign": this.emitAssign(s); return;
             case "if": this.emitIf(s); return;
             case "do": for (const it of s.body) {
@@ -192,29 +194,25 @@ class Codegen {
             case "while": this.emitWhile(s); return;
             case "iter": this.emitIter(s); return;
             case "case": this.emitCase(s); return;
-            case "call": this.emitCall(s.name, s.args, s.pos, false); return;
+            case "call": this.emitCall(s.name, s.args, s.pos); return;
             case "return":
                 if (s.value) this.evalExpr(s.value, this.procReturnType());
                 this.line(`    ret`);
                 return;
-            case "goto": this.line(`    jmp  ${userLabel(s.label)}`); return;
+            case "goto": this.line(`    jmp  ${this.userLabel(s.label, s.pos)}`); return;
         }
     }
 
     private emitAssign(s: AssignStmt): void {
-        const vType = this.assignTargetType(s.targets[0]!);
-        this.evalExpr(s.value, vType);
+        const types = s.targets.map((t) => this.assignTargetType(t));
+        const width = types.includes("word") ? "word" : "byte";
+        this.evalExpr(s.value, width);
         for (let i = 0; i < s.targets.length; i++) {
-            const t = s.targets[i]!;
-            if (i < s.targets.length - 1) {
-                if (vType === "word") this.line(`    push h`);
-                else this.line(`    push psw`);
-            }
-            this.storeToLValue(t, vType);
-            if (i < s.targets.length - 1) {
-                if (vType === "word") this.line(`    pop  h`);
-                else this.line(`    pop  psw`);
-            }
+            const last = i === s.targets.length - 1;
+            if (!last) this.line(width === "word" ? `    push h` : `    push psw`);
+            if (width === "word" && types[i] === "byte") this.wordToByte();
+            this.storeToLValue(s.targets[i]!, types[i]!);
+            if (!last) this.line(width === "word" ? `    pop  h` : `    pop  psw`);
         }
     }
 
@@ -234,7 +232,7 @@ class Codegen {
 
     private storeToLValue(t: LValue, vType: "byte" | "word"): void {
         const sym = this.res.symOf.get(t)!;
-        const label = symLabel(sym);
+        const label = this.labels.ofSym(sym);
         if (t.kind === "ref") {
             if (vType === "byte") this.line(`    sta  ${label}`);
             else this.line(`    shld ${label}`);
@@ -263,7 +261,7 @@ class Codegen {
         if (sym.decl.type.kind !== "array") throw new Error("internal: not an array");
         this.evalExpr(index, "word");
         if (unit === 2) this.line(`    dad  h`);
-        this.line(`    lxi  d, ${symLabel(sym)}`);
+        this.line(`    lxi  d, ${this.labels.ofSym(sym)}`);
         this.line(`    dad  d`);
     }
 
@@ -291,7 +289,7 @@ class Codegen {
             throw new CodegenError(`loop variable '${s.var}' must be scalar`, s.pos);
         }
         const width: "byte" | "word" = varSym.decl.type.kind === "byte" ? "byte" : "word";
-        const label = symLabel(varSym);
+        const label = this.labels.ofSym(varSym);
 
         this.evalExpr(s.from, width);
         if (width === "byte") this.line(`    sta  ${label}`);
@@ -342,7 +340,7 @@ class Codegen {
             this.line(`    dad  d`);
             this.line(`    shld ${label}`);
         }
-        this.line(`    jmp  ${head}`);
+        this.line(`    jnc  ${head}`);         // a counter that wraps ends the loop
         this.line(`${end}:`);
     }
 
@@ -385,32 +383,90 @@ class Codegen {
         this.line(`${end}:`);
     }
 
-    private emitCall(name: string, args: Expr[], pos: Pos, asExpr: boolean): void {
+    private emitCall(name: string, args: Expr[], pos: Pos): void {
         const sym = this.res.global.lookup(name) ?? this.currentScope()?.lookup(name);
         if (!sym || sym.kind !== "proc") {
             throw new CodegenError(`not a procedure: '${name}'`, pos);
         }
         const proc = sym.proc;
-        const regs = proc.regs;
+        const widths = sym.sig.params.map((p) => p === "byte" ? "byte" as const : "word" as const);
+        if (proc.regs) this.emitRegArgs(args, widths, proc.regs, pos);
+        else this.emitSlotArgs(proc, args, widths);
+        this.line(`    call ${this.labels.ofProc(proc)}`);
+    }
+
+    // Arguments go to the callee's static slots.  When a later argument calls
+    // back into the callee, the earlier values wait on the stack instead.
+    private emitSlotArgs(proc: Proc, args: Expr[], widths: ("byte" | "word")[]): void {
+        const scope = this.res.scopeOf.get(proc)!;
+        const store = (i: number): void => {
+            const slot = this.labels.ofSym(scope.lookupLocal(proc.params[i]!)!);
+            this.line(widths[i] === "byte" ? `    sta  ${slot}` : `    shld ${slot}`);
+        };
+        const waiting: number[] = [];
         for (let i = 0; i < args.length; i++) {
-            const pType = sym.sig.params[i] === "byte" ? "byte" : "word";
-            this.evalExpr(args[i]!, pType);
-            if (regs) {
-                this.moveToReg(pType, regs[i]!, pos);
-            } else {
-                const paramName = proc.params[i]!;
-                const paramSym = this.res.scopeOf.get(proc)!.lookupLocal(paramName);
-                if (!paramSym || (paramSym.kind !== "param" && paramSym.kind !== "var")) {
-                    throw new CodegenError(`cannot resolve param '${paramName}' of '${name}'`, pos);
-                }
-                const slot = symLabel(paramSym);
-                if (pType === "byte") this.line(`    sta  ${slot}`);
-                else this.line(`    shld ${slot}`);
-            }
+            this.evalExpr(args[i]!, widths[i]!);
+            if (args.slice(i + 1).some((a) => this.mayCall(a, proc))) {
+                this.line(widths[i] === "byte" ? `    push psw` : `    push h`);
+                waiting.push(i);
+            } else store(i);
         }
-        this.line(`    call ${procLabel(name)}`);
-        if (!asExpr) {
-            // result discarded if any
+        for (const i of waiting.reverse()) {
+            this.line(widths[i] === "byte" ? `    pop  psw` : `    pop  h`);
+            store(i);
+        }
+    }
+
+    // Evaluating an argument may use every register, so all but the last
+    // computed value wait on the stack; constants are loaded at the very end.
+    // Bytes are popped through A, so the argument for A is popped last.
+    private emitRegArgs(args: Expr[], widths: ("byte" | "word")[], regs: ParamReg[], pos: Pos): void {
+        const all = args.map((e, i) => ({ e, width: widths[i]!, reg: regs[i]! }));
+        const isConst = (e: Expr): boolean => e.kind === "num" || e.kind === "addrOf";
+        const single = all.length === 1;
+        const computed = all.filter((a) => single || !isConst(a.e));
+        const constant = all.filter((a) => !single && isConst(a.e));
+        computed.sort((a, b) => Number(b.reg === "A") - Number(a.reg === "A"));
+        computed.forEach((a, i) => {
+            this.evalExpr(a.e, a.width);
+            if (i === computed.length - 1) this.moveToReg(a.width, a.reg, pos);
+            else this.line(a.width === "byte" ? `    push psw` : `    push h`);
+        });
+        for (const a of computed.slice(0, -1).reverse()) {
+            if (a.width === "byte") {
+                this.line(`    pop  psw`);
+                this.moveToReg("byte", a.reg, pos);
+            } else this.line(`    pop  ${a.reg[0]!.toLowerCase()}`);
+        }
+        for (const a of constant) this.loadConst(a.e, a.width, a.reg);
+    }
+
+    private loadConst(e: Expr, width: "byte" | "word", reg: ParamReg): void {
+        const r = reg[0]!.toLowerCase();
+        if (e.kind === "addrOf") {
+            const label = this.labels.ofSym(this.res.symOf.get(e)!);
+            this.line(width === "byte" ? `    mvi  ${r}, low(${label})` : `    lxi  ${r}, ${label}`);
+        } else if (e.kind === "num") {
+            if (width === "byte" && e.value > 0xff) {
+                throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
+            }
+            this.line(width === "byte" ? `    mvi  ${r}, ${hex8(e.value)}` : `    lxi  ${r}, ${hex16(e.value)}`);
+        }
+    }
+
+    // Could evaluating `e` run `target`?
+    private mayCall(e: Expr, target: Proc): boolean {
+        switch (e.kind) {
+            case "num": case "str": case "addrOf": return false;
+            case "ref": case "call": {
+                const sym = this.res.symOf.get(e);
+                if (sym?.kind === "proc" && canReach(this.res, sym.proc, target)) return true;
+                return e.kind === "call" && e.args.some((a) => this.mayCall(a, target));
+            }
+            case "index": return this.mayCall(e.index, target);
+            case "un": return this.mayCall(e.arg, target);
+            case "bin": return this.mayCall(e.lhs, target) || this.mayCall(e.rhs, target);
+            case "builtin": return e.args.some((a) => this.mayCall(a, target));
         }
     }
 
@@ -437,6 +493,12 @@ class Codegen {
                 default: throw new CodegenError(`internal: bad word reg '${reg}'`, pos);
             }
         }
+    }
+
+    private userLabel(name: string, pos: Pos): string {
+        const sym = this.currentScope().lookup(name);
+        if (!sym || sym.kind !== "label") throw new CodegenError(`undefined label '${name}'`, pos);
+        return this.labels.ofSym(sym);
     }
 
     private currentScope() {
@@ -466,7 +528,7 @@ class Codegen {
                 const sym = this.res.symOf.get(e);
                 if (!sym) throw new CodegenError(`unresolved ref '${e.name}'`, e.pos);
                 if (sym.kind === "proc") {
-                    this.emitCall(e.name, [], e.pos, true);
+                    this.emitCall(e.name, [], e.pos);
                     if (want === "word" && sym.sig.return === "byte") this.byteToWord();
                     if (want === "byte" && (sym.sig.return === "word" || sym.sig.return === "address")) this.wordToByte();
                     return;
@@ -476,7 +538,7 @@ class Codegen {
                 }
                 const t = sym.decl.type;
                 if (t.kind === "array") throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
-                const label = symLabel(sym);
+                const label = this.labels.ofSym(sym);
                 if (t.kind === "byte") {
                     this.line(`    lda  ${label}`);
                     if (want === "word") this.byteToWord();
@@ -527,7 +589,7 @@ class Codegen {
                     return;
                 }
                 if (sym.kind !== "proc") throw new CodegenError(`'${e.name}' is not callable`, e.pos);
-                this.emitCall(e.name, e.args, e.pos, true);
+                this.emitCall(e.name, e.args, e.pos);
                 const ret = sym.sig.return;
                 if (want === "word" && ret === "byte") this.byteToWord();
                 if (want === "byte" && (ret === "word" || ret === "address")) this.wordToByte();
@@ -536,7 +598,7 @@ class Codegen {
             case "addrOf": {
                 const sym = this.res.symOf.get(e);
                 if (!sym) throw new CodegenError(`unresolved addrOf '${e.name}'`, e.pos);
-                const label = symLabel(sym);
+                const label = this.labels.ofSym(sym);
                 this.line(`    lxi  h, ${label}`);
                 if (want === "byte") this.wordToByte();
                 return;
@@ -583,6 +645,12 @@ class Codegen {
         if (isRel) {
             this.emitCompare(op, lhs, rhs, operandType, pos);
             if (want === "word") this.byteToWord();
+            return;
+        }
+        if (want === "byte" && this.isWide(this.res.typeOf.get(lhs), this.res.typeOf.get(rhs)) &&
+            !(this.fitsByte(op, lhs, rhs))) {
+            this.emitBinary(op, lhs, rhs, "word", pos);
+            this.wordToByte();
             return;
         }
         this.evalExpr(lhs, operandType);
@@ -751,9 +819,18 @@ class Codegen {
             this.line(`    xchg`);
             this.line(`    pop  h`);
             this.line(`    mov  a, l`);
-            this.line(`    sub  e`);
-            this.line(`    mov  a, h`);
-            this.line(`    sbb  d`);
+            if (normOp === "=" || normOp === "<>") {
+                const differ = this.fresh("cne");
+                this.line(`    cmp  e`);
+                this.line(`    jnz  ${differ}`);
+                this.line(`    mov  a, h`);
+                this.line(`    cmp  d`);
+                this.line(`${differ}:`);
+            } else {
+                this.line(`    sub  e`);
+                this.line(`    mov  a, h`);
+                this.line(`    sbb  d`);
+            }
         }
         let jmpTrue: string;
         switch (normOp) {
@@ -772,10 +849,23 @@ class Codegen {
     }
 
     private widerOperandType(a: Expr, b: Expr): "byte" | "word" {
-        const ta = this.res.typeOf.get(a);
-        const tb = this.res.typeOf.get(b);
-        const isWord = (t?: { kind: string }) => t?.kind === "word" || t?.kind === "address";
-        return isWord(ta) || isWord(tb) ? "word" : "byte";
+        return this.isWide(this.res.typeOf.get(a), this.res.typeOf.get(b)) ? "word" : "byte";
+    }
+
+    private isWide(...types: ({ kind: string } | undefined)[]): boolean {
+        return types.some((t) => t?.kind === "word" || t?.kind === "address");
+    }
+
+    // The low byte of + - * AND OR XOR depends only on the low bytes of the
+    // operands, so those may be computed in 8 bits.  / and MOD may not.
+    private fitsByte(op: BinOp, lhs: Expr, rhs: Expr): boolean {
+        if ((op === "/" || op === "MOD") && this.widerOperandType(lhs, rhs) === "word") return false;
+        return this.lowByteEvaluable(lhs) && this.lowByteEvaluable(rhs);
+    }
+    private lowByteEvaluable(e: Expr): boolean {
+        if (e.kind === "num") return e.value <= 0xff;
+        if (e.kind === "un") return this.lowByteEvaluable(e.arg);
+        return true;    // nested operators make their own choice
     }
 
     private byteToWord(): void {
@@ -804,22 +894,6 @@ function hex16(n: number): string {
     const s = (n & 0xffff).toString(16).toUpperCase().padStart(4, "0");
     return (s[0]! >= "A" ? "0" : "") + s + "h";
 }
-function dataLabel(name: string): string { return name.toLowerCase(); }
-function localLabel(proc: string, name: string): string { return `${proc.toLowerCase()}_${name.toLowerCase()}`; }
-function procLabel(name: string): string { return name.toLowerCase(); }
-function userLabel(name: string): string { return name.toLowerCase(); }
-
-function symLabel(sym: Sym): string {
-    if (sym.kind === "var") {
-        if (sym.storage === "global" || sym.storage === "absolute") return dataLabel(sym.decl.name);
-        if (!sym.proc) throw new Error(`local var '${sym.decl.name}' has no owning proc`);
-        return localLabel(sym.proc.name, sym.decl.name);
-    }
-    if (sym.kind === "param") return localLabel(sym.proc.name, sym.decl.name);
-    if (sym.kind === "proc") return procLabel(sym.proc.name);
-    throw new Error(`no asm label for symbol kind '${sym.kind}'`);
-}
-
 function symName(sym: Sym): string {
     if (sym.kind === "var" || sym.kind === "param") return sym.decl.name;
     if (sym.kind === "proc") return sym.proc.name;

@@ -116,14 +116,31 @@ test("relational expression is byte", () => {
     expect(res.typeOf.get(assign.value)).toEqual({ kind: "byte" });
 });
 
-test("procedure can be called recursively from its own body", () => {
+test("direct recursion is rejected", () => {
     expect(() => run(`
         FACT: PROCEDURE(N) BYTE;
             DECLARE N BYTE;
             IF N = 0 THEN RETURN 1;
             RETURN N * FACT(N - 1);
         END FACT;
-    `)).not.toThrow();
+    `)).toThrow(/'FACT' calls itself; recursion needs REENTRANT/);
+});
+
+test("mutual recursion is rejected", () => {
+    expect(() => run(`
+        PING: PROCEDURE; CALL PONG; END PING;
+        PONG: PROCEDURE; CALL PING; END PONG;
+    `)).toThrow(/'PING' calls itself through 'PONG'/);
+});
+
+test("duplicate labels in one procedure are rejected", () => {
+    expect(() => run("L: ; DO; L: ; END;")).toThrow(/duplicate label 'L'/);
+});
+
+test("overlapping REGS are rejected", () => {
+    expect(() => run(`
+        P: PROCEDURE(A, B) REGS(HL, L) AT (0F000H); DECLARE A ADDRESS; DECLARE B BYTE; END P;
+    `)).toThrow(/duplicate register 'L'/);
 });
 
 test("inner procedure decl shadows outer", () => {

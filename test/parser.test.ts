@@ -128,3 +128,9 @@ test("parse error carries source position", () => {
         expect((e as ParseError).pos.line).toBe(2);
     }
 });
+
+test("malformed and oversized numbers are rejected", () => {
+    for (const n of ["0FF", "12AB", "129B", "9O", "10000H"]) {
+        expect(() => parse(tokenize(`X = ${n};`))).toThrow(ParseError);
+    }
+});

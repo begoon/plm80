@@ -9,10 +9,12 @@ For a procedure `FOO: PROCEDURE (A, B, ...) ...;` the compiler allocates one sta
 At a call site `CALL FOO(E1, E2, ...)` (or `R = FOO(E1, E2, ...)`), the compiler:
 
 1. Evaluates each argument into `A` (byte) or `HL` (word), in left-to-right order.
-2. Immediately after each argument is evaluated, writes it to its slot via `sta foo_a` or `shld foo_a`.
+2. Writes each value to its slot via `sta foo_a` or `shld foo_a` right after evaluating it. If a later argument calls `FOO` again, directly or through another procedure, the value waits on the stack until that argument is done.
 3. Emits `call foo` once all slots are populated.
 
 Arguments are therefore passed **through memory**, not registers.
+
+If two symbols would get the same label (a global `FOO_A` next to parameter `A` of `FOO`), the later one gets a numeric suffix such as `foo_a_2`. Slots of `AT` procedures are named first, so shims can rely on them.
 
 ## Return value
 
@@ -73,6 +75,6 @@ Not yet supported. When added, they will save all registers on entry and restore
 
 ## Caveats / things to watch
 
-- **No recursion.** Because parameters and locals are static slots, calling a procedure recursively clobbers its own state. Sema allows recursion syntactically, but codegen for a self-call will overwrite the caller's frame. Fix requires a `REENTRANT` attribute and stack-allocated frames — a v0.1+ project.
+- **No recursion.** Parameters and locals are static slots, so a recursive call would overwrite the caller's frame. Sema rejects direct and mutual recursion. Lifting this requires a `REENTRANT` attribute and stack-allocated frames.
 - **Re-entry from interrupt.** Same hazard as above. If an interrupt handler might call into a procedure that's already on the call chain, expect corruption. Keep ISRs self-contained or declare their callees `REENTRANT` once we support it.
 - **External callee clobbers our static slots.** The convention reserves `<proc>_<param>` slots for that procedure's params. A wild external routine that writes to arbitrary memory can still corrupt other variables — this is the user's problem, not ours.

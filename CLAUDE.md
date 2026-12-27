@@ -36,6 +36,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | `src/parser.ts` | Recursive-descent parser. `parse(tokens) -> Program`. Throws `ParseError` with source position. |
 | `src/sema.ts` | Two-pass analyzer: hoist decls/procs/labels, then walk statements and type expressions. Produces `Resolution { global, scopeOf, symOf, typeOf, sigOf }` via maps — **does not rewrite the AST**. Throws `SemaError`. |
 | `src/codegen.ts` | Tree-walking emitter → asm8 text. Consults `Resolution` for symbol kinds and label names. Throws `CodegenError` for unsupported constructs (always with a position and a hint). |
+| `src/labels.ts` | Gives every symbol a unique asm label (`foo`, `proc_x`, numeric suffix on collision). Always go through it. |
 | `src/cli.ts` | Argument parsing; chooses which stage to run (`--tokens`, `--ast`, `--check`, otherwise full compile). |
 
 ## ABI (static-slot + REGS)
@@ -82,20 +83,21 @@ Captured in memory (`reference_rk86_emulator`). Key points:
 
 ## Tests
 
-101 tests across 6 files:
+Test files:
 
 - `test/lexer.test.ts` — tokens, radix numbers, strings, comments, compound punct.
 - `test/preprocess.test.ts` — `LITERALLY` token-stream substitution.
 - `test/parser.test.ts` — grammar coverage including error positions.
 - `test/sema.test.ts` — resolution, typing, arity, scope, call-vs-index.
 - `test/codegen.test.ts` — string-match on emitted asm + assembly round-trip via `asm8080`.
+- `test/run.test.ts` — compile, assemble and execute on the bundled 8080 simulator (`test/sim.ts`), then check memory. Milliseconds per case; prefer this for new codegen behaviour.
 - `test/e2e.test.ts` — compile → assemble → run under rk86 → grep stdout for expected output. ~1.5s per case.
 
 When changing codegen, expect to update codegen.test.ts golden patterns. When changing parser, most sema and codegen tests should still pass unchanged — if they don't, something unintended changed.
 
 ## Risky operations to watch
 
-- Recursion in PL/M source: sema allows it, codegen silently miscompiles because params/locals are static slots. A self-call overwrites its own frame. Fix when `REENTRANT` lands; until then trust the programmer not to recurse.
+- Recursion is rejected by sema (`rejectRecursion`), because params/locals are static slots. Lift it only together with `REENTRANT`.
 - Monitor work cells (7600+) are shared with the ROM BIOS. Declaring overlapping `AT` variables is allowed but the user can clobber the monitor mid-call.
 - Top-of-stack at `76CFh` is just below video memory (`76D0h`). Deeper stacks eat into the monitor's own variables around `7640..76CE`. If you hit weird display issues, check stack depth.
 

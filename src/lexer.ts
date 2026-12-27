@@ -38,7 +38,7 @@ export function tokenize(source: string): Token[] {
         if (isAlpha(c)) {
             let j = i;
             while (j < source.length && isIdent(source[j]!)) j++;
-            const text = source.slice(i, j).toUpperCase();
+            const text = source.slice(i, j).replaceAll("$", "").toUpperCase();
             advance(j - i);
             if (KEYWORD_SET.has(text)) {
                 tokens.push({ kind: "kw", text, keyword: text as Keyword, pos: start });
@@ -50,7 +50,7 @@ export function tokenize(source: string): Token[] {
 
         if (isDigit(c)) {
             let j = i;
-            while (j < source.length && isHexDigit(source[j]!)) j++;
+            while (j < source.length && (isHexDigit(source[j]!) || source[j] === "$")) j++;
             let base = 10;
             let digEnd = j;
             let end = j;
@@ -62,8 +62,10 @@ export function tokenize(source: string): Token[] {
                 if (last === "B") { base = 2; digEnd = j - 1; }
                 else if (last === "D") { base = 10; digEnd = j - 1; }
             }
-            const digits = source.slice(i, digEnd);
-            const value = parseInt(digits, base);
+            const digits = source.slice(i, digEnd).replaceAll("$", "").toUpperCase();
+            // NaN marks a malformed literal; the parser reports it with a position.
+            const valid = digits !== "" && [...digits].every((c) => parseInt(c, 16) < base);
+            const value = valid ? parseInt(digits, base) : NaN;
             const text = source.slice(i, end);
             advance(end - i);
             tokens.push({ kind: "number", text, value, pos: start });
@@ -102,10 +104,10 @@ export function tokenize(source: string): Token[] {
 }
 
 function isAlpha(c: string): boolean {
-    return (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || c === "$" || c === "_";
+    return (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || c === "_";
 }
 function isDigit(c: string): boolean { return c >= "0" && c <= "9"; }
 function isHexDigit(c: string): boolean {
     return isDigit(c) || (c >= "A" && c <= "F") || (c >= "a" && c <= "f");
 }
-function isIdent(c: string): boolean { return isAlpha(c) || isDigit(c); }
+function isIdent(c: string): boolean { return isAlpha(c) || isDigit(c) || c === "$"; }
