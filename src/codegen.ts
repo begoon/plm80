@@ -126,7 +126,7 @@ class Codegen {
         this.text(`; --- data ---`);
         const emitDecl = (d: Decl): void => {
             const labelName = this.labels.ofDecl(d);
-            if (d.at !== undefined) return;
+            if (d.at !== undefined || d.based !== undefined) return;
             const t = d.type;
             if (t.kind === "byte") {
                 if (d.initial) {
@@ -628,12 +628,20 @@ class Codegen {
         if (e.kind !== "addrOf") return null;
         const sym = this.res.symOf.get(e);
         if (!sym) throw new CodegenError(`unresolved addrOf '${e.name}'`, e.pos);
+        if (sym.kind !== "proc" && sym.kind !== "label" && sym.decl.based !== undefined) return null;
         const label = this.labels.ofSym(sym);
         return want === "byte" ? `low(${label})` : label;
     }
 
-    // The variable an expression or target names, if it is an array element.
+    // The variable an expression or target names, if its address has to be
+    // computed: an array element, or anything BASED.
     private element(e: Expr | LValue): Element | null {
+        if (e.kind === "ref") {
+            const sym = this.res.symOf.get(e);
+            if (!sym || sym.kind !== "var" || sym.decl.based === undefined || sym.decl.type.kind === "array") return null;
+            const index: Expr = { kind: "num", value: 0, pos: e.pos };
+            return { decl: sym.decl, index, width: sym.decl.type.kind === "byte" ? "byte" : "word" };
+        }
         const index = e.kind === "index" ? e.index : e.kind === "call" ? e.args[0] : undefined;
         if (!index) return null;
         const sym = this.res.symOf.get(e);
@@ -647,11 +655,12 @@ class Codegen {
             const sym = this.res.symOf.get(e);
             if (!sym || (sym.kind !== "var" && sym.kind !== "param")) return null;
             if (sym.decl.type.kind === "array") throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
+            if (sym.decl.based !== undefined) return null;
             return { label: this.labels.ofSym(sym), width: sym.decl.type.kind === "byte" ? "byte" : "word" };
         }
         const el = this.element(e);
         const i = el && this.fold(el.index, "word");
-        if (!el || i === null) return null;
+        if (!el || i === null || el.decl.based !== undefined) return null;
         return { label: offset(this.labels.ofDecl(el.decl), i * (el.width === "byte" ? 1 : 2)), width: el.width };
     }
 
@@ -777,6 +786,13 @@ class Codegen {
                 } else if (e.kind === "bin") this.emitBinary(e, want);
                 else this.emitUnary(e, want);
                 return;
+            case "addrOf": {
+                const sym = this.res.symOf.get(e);      // constText took every other case
+                const pointer = sym?.kind === "var" ? this.res.baseOf.get(sym.decl) : undefined;
+                if (!pointer) throw new CodegenError(`cannot take the address of '${e.name}'`, e.pos);
+                this.ins(want === "byte" ? "lda" : "lhld", this.labels.ofSym(pointer));
+                return;
+            }
             case "str": throw new CodegenError(`string expressions not supported in v0`, e.pos);
             default: throw new CodegenError(`cannot evaluate '${e.kind}'`, e.pos);
         }
@@ -797,6 +813,18 @@ class Codegen {
         }
         const label = this.labels.ofDecl(el.decl);
         const c = this.fold(index, "word");
+        const pointer = this.res.baseOf.get(el.decl);
+        if (pointer) {
+            if (c === null) {
+                this.evalExpr(index, "word");
+                if (unit === 2) this.ins("dad", "h");
+                this.ins("xchg");
+            }
+            this.ins("lhld", this.labels.ofSym(pointer));
+            if (c === null) this.ins("dad", "d");
+            this.addConst(((c ?? 0) + extra) * unit, "word");
+            return;
+        }
         if (c !== null) {
             this.ins("lxi", "h", offset(label, (c + extra) * unit));
             return;

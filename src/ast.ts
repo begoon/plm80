@@ -15,6 +15,7 @@ export type Decl = {
     type: PlmType;
     initial?: Expr[];
     at?: number;
+    based?: string;     // name of the pointer variable
     pos: Pos;
 };
 

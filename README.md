@@ -24,7 +24,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Area | Supported |
 | --- | --- |
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size `(n)` arrays of any scalar |
-| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement |
+| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s |
 | Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, `.NAME` address-of, array indexing, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL` |
@@ -35,7 +35,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
 - Nested procedures, `REENTRANT`, `INTERRUPT n`.
-- `BASED` pointers, `STRUCTURE`.
+- `STRUCTURE`.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
 - Built-ins: `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME`.
@@ -101,7 +101,7 @@ Each program in `docs/examples/` is a complete source you can build and run, and
 | [`docs/examples/sum.plm`](docs/examples/sum.plm) | `PROCEDURE` with args + return value, array indexing, recursion-free self-contained proc. |
 | [`docs/examples/hello.plm`](docs/examples/hello.plm) | Radio-86RK monitor ROM calls via `REGS(...)` + `.` address-of. |
 | [`docs/examples/literally.plm`](docs/examples/literally.plm) | `LITERALLY` macros for named constants: monitor vectors, loop bound, byte literals. |
-| [`docs/examples/strlen.plm`](docs/examples/strlen.plm) | C-like strlen accepting any string address — uses `BYTE(65535) AT (0)` as a pre-BASED pointer-deref trick. |
+| [`docs/examples/strlen.plm`](docs/examples/strlen.plm) | C-like strlen accepting any string address — walks it with a `BASED` variable. |
 | [`docs/examples/videomem.plm`](docs/examples/videomem.plm) | Direct writes to Radio-86RK video RAM at `76D0h` — fills all 78×30 cells with a rolling byte counter, no monitor calls. |
 | [`docs/examples/greeting.plm`](docs/examples/greeting.plm) | End-to-end demo: banner, number sequence, sum, halt — all via monitor routines. |
 
@@ -257,14 +257,13 @@ Rough ordering, highest leverage first within each group.
 
 1. **`REENTRANT` — stack frames, recursion.** Requires refactoring every storage-access site in codegen to route through a helper that switches between static-slot and SP-relative addressing. Naive "callee-saves" does not work for genuine recursion. Unblocks every program that recurses or needs re-entrant ISRs.
 2. **`INTERRUPT n` procs.** Register save/restore prologue plus `ei / ret`. Prerequisite for driving timer and keyboard ISRs on real hardware.
-3. **`BASED` pointers.** Indirect addressing through a variable — unlocks linked lists, ring buffers, and anything that needs heap-like references.
-4. **`STRUCTURE`.** Named aggregates with field offsets. Mostly layout arithmetic plus a field-resolution pass in sema, once `BASED` is in.
-5. **Nested procedures.** Shares frame-management machinery with `REENTRANT`; cheaper to land after that.
-6. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
-7. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-8. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
-9. **Remaining built-ins.** `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME` — each a small runtime helper once the above is in place.
-10. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
+3. **`STRUCTURE`.** Named aggregates with field offsets. Mostly layout arithmetic plus a field-resolution pass in sema.
+4. **Nested procedures.** Shares frame-management machinery with `REENTRANT`; cheaper to land after that.
+5. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
+6. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
+7. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
+8. **Remaining built-ins.** `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME` — each a small runtime helper once the above is in place.
+9. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 
 ### Tooling and quality
 

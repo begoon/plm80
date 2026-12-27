@@ -42,7 +42,7 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 5. Language
 
-- [ ] `BASED` variables
+- [x] `BASED` variables
 - [ ] `STRUCTURE`
 
 ## 6. Later

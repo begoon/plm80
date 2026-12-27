@@ -49,6 +49,8 @@ export type Resolution = {
     sigOf: Map<Proc, ProcSig>;
     // Direct calls made by each procedure; the key null is the main program.
     calls: Map<Proc | null, Map<Proc, Pos>>;
+    // The pointer behind each BASED variable.
+    baseOf: Map<Decl, Sym>;
     // Procedures whose address is taken; they may be called from anywhere.
     addressTaken: Set<Proc>;
 };
@@ -68,6 +70,7 @@ export function analyze(program: Program): Resolution {
         sigOf: new Map(),
         calls: new Map(),
         addressTaken: new Set(),
+        baseOf: new Map(),
     };
     const a = new Analyzer(res);
     a.program(program);
@@ -157,6 +160,7 @@ class Analyzer {
             if (item.kind !== "decl") continue;
             const idx = proc.params.indexOf(item.name);
             if (idx >= 0) {
+                if (item.based !== undefined) throw new SemaError(`parameter '${item.name}' cannot be BASED`, item.pos);
                 const k = scalarOf(item.type, item.pos, true);
                 paramKinds[idx] = k;
             }
@@ -213,8 +217,21 @@ class Analyzer {
         if (prev) throw new SemaError(`duplicate declaration of '${proc.name}'`, proc.pos);
     }
 
+    private resolveBase(d: Decl, scope: Scope): void {
+        if (d.based === undefined) return;
+        const base = scope.lookup(d.based);
+        if (!base) throw new SemaError(`undefined base '${d.based}' of '${d.name}'`, d.pos);
+        const isPointer = (base.kind === "var" || base.kind === "param") &&
+            (base.decl.type.kind === "address" || base.decl.type.kind === "word") && base.decl.based === undefined;
+        if (!isPointer) {
+            throw new SemaError(`base '${d.based}' of '${d.name}' must be an ADDRESS variable that is not BASED itself`, d.pos);
+        }
+        this.res.baseOf.set(d, base);
+    }
+
     private walkItem(item: Item, scope: Scope): void {
         if (item.kind === "decl") {
+            this.resolveBase(item, scope);
             if (item.initial) {
                 for (const e of item.initial) this.typeExpr(e, scope);
             }
@@ -226,6 +243,7 @@ class Analyzer {
             this.caller = item;
             for (const bodyItem of item.body) {
                 if (bodyItem.kind === "decl") {
+                    this.resolveBase(bodyItem, inner);
                     if (bodyItem.initial) {
                         for (const e of bodyItem.initial) this.typeExpr(e, inner);
                     }
@@ -268,6 +286,7 @@ class Analyzer {
                 if (sym.decl.type.kind === "array") {
                     throw new SemaError(`loop variable '${s.var}' must be scalar`, s.pos);
                 }
+                if (sym.decl.based !== undefined) throw new SemaError(`loop variable '${s.var}' cannot be BASED`, s.pos);
                 this.typeExpr(s.from, scope);
                 this.typeExpr(s.to, scope);
                 if (s.step) this.typeExpr(s.step, scope);

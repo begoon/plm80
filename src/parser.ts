@@ -174,7 +174,18 @@ class Parser {
             const first = this.eatIdent();
             names.push({ name: first.text, pos: first.pos });
         }
+        let based: string | undefined;
+        if (this.isKw("BASED")) {
+            this.eatKw("BASED");
+            based = this.eatIdent().text;
+            if (names.length > 1) {
+                throw new ParseError(`BASED not allowed with multi-name DECLARE; declare names separately`, kw.pos);
+            }
+        }
         const type = this.typeSpec();
+        if (based !== undefined && (this.isKw("AT") || this.isKw("INITIAL"))) {
+            throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
+        }
         let initial: Expr[] | undefined;
         let at: number | undefined;
         if (this.isKw("AT")) {
@@ -207,6 +218,7 @@ class Parser {
             const base: Decl = { kind: "decl", name: n.name, type, pos: n.pos };
             if (initial) base.initial = initial;
             if (at !== undefined) base.at = at;
+            if (based !== undefined) base.based = based;
             out.push(base);
         }
     }

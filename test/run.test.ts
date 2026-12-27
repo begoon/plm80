@@ -195,3 +195,47 @@ describe("symbol names", () => {
 test("AT variable declared inside a procedure", () => {
     expect(byte("P: PROCEDURE; DECLARE Z BYTE AT (0E002H); Z = 7; END P; CALL P;")).toBe(7);
 });
+
+describe("BASED variables", () => {
+    const D = `DECLARE BUF BYTE(8) INITIAL(10, 20, 30, 40, 50, 60, 70, 80);
+        DECLARE WBUF ADDRESS(4) INITIAL(1000, 2000, 3000, 4000);
+        DECLARE (P, PW) ADDRESS; DECLARE B BASED P BYTE; DECLARE BA BASED P BYTE(8);
+        DECLARE WD BASED PW ADDRESS; DECLARE WDA BASED PW ADDRESS(4);`;
+    test("reads follow the pointer", () => {
+        expect(byte(`${D} P = .BUF; Q = B; P = P + 2; Q = Q + B;`)).toBe(40);
+        expect(word(`${D} PW = .WBUF; R = WD; PW = PW + 4; R = R + WD;`)).toBe(4000);
+    });
+    test("arrays, constant and computed indexes", () => {
+        expect(byte(`${D} P = .BUF; X = 3; Q = BA(X) + BA(X + 1) + BA(7);`)).toBe(170);
+        expect(word(`${D} PW = .WBUF; X = 1; R = WDA(X) + WDA(X + 2) + WDA(0);`)).toBe(7000);
+    });
+    test("writes, steps and multiple targets", () => {
+        const r = runPlm(`${VARS} DECLARE (P, PW) ADDRESS; DECLARE B BASED P BYTE; DECLARE BA BASED P BYTE(8);
+            DECLARE WD BASED PW ADDRESS; X = 2;
+            P = 0E010H; B = 5; B = B + 1; BA(X) = 9; BA(X) = BA(X) - 1; BA(X + 1) = X; BA(4) = 77;
+            PW = 0E020H; WD = 1234; WD = WD + 1; PW = PW + 2; WD, Q = 300;`);
+        expect([0, 2, 3, 4].map((i) => r.byte(0xe010 + i))).toEqual([6, 8, 2, 77]);
+        expect([r.word(0xe020), r.word(0xe022), r.byte(Q)]).toEqual([1235, 300, 300 & 255]);
+    });
+    test("address of a BASED variable is the pointer value", () => {
+        expect(word(`${D} P = 1234H; R = .B; Q = LOW(.B);`)).toBe(0x1234);
+        expect(byte(`${D} P = 1234H; Q = LOW(.B);`)).toBe(0x34);
+    });
+    test("a store through a pointer is seen by the variable it hits", () => {
+        expect(byte(`${D} P = .X; X = 1; B = 2; Q = X;`)).toBe(2);
+    });
+    test("pointer parameter: strlen", () => {
+        expect(word(`LEN: PROCEDURE (S) ADDRESS; DECLARE (S, N) ADDRESS; DECLARE C BASED S BYTE;
+                N = 0; DO WHILE C <> 0; S = S + 1; N = N + 1; END; RETURN N; END LEN;
+            DECLARE T BYTE(8) INITIAL('HELLO', 0); R = LEN(.T);`)).toBe(5);
+    });
+    test("bad declarations are rejected", () => {
+        for (const src of [
+            "DECLARE B BASED NOPE BYTE;",
+            "DECLARE P BYTE; DECLARE B BASED P BYTE;",
+            "DECLARE P ADDRESS; DECLARE A BASED P ADDRESS; DECLARE B BASED A BYTE;",
+            "DECLARE P ADDRESS; DECLARE B BASED P BYTE INITIAL(1);",
+            "DECLARE P ADDRESS; DECLARE B BASED P BYTE; DO B = 1 TO 2; END;",
+        ]) expect(() => runPlm(src)).toThrow(/BASED|base/);
+    });
+});
