@@ -38,12 +38,12 @@ Correctness first, then speed and size. Ticked items are done.
 
 - [x] `publish.yml`: a `vX.Y.Z` tag on `main` publishes through OIDC, no npm token
 - [x] `repository.url` matches the GitHub repository
-- [ ] Trusted publisher configured on npmjs.com (manual, see `RELEASING.md`)
+- [x] Trusted publisher configured on npmjs.com; 0.2.0 released with it
 
 ## 5. Language
 
 - [x] `BASED` variables
-- [ ] `STRUCTURE`
+- [x] `STRUCTURE`, address of elements and members, sizes before the type
 
 ## 6. Later
 

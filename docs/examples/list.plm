@@ -1,0 +1,35 @@
+/*  Linked list built from an array of structures and walked through a
+    BASED structure.
+
+    NODE holds the storage.  CUR has none: its members are whatever P
+    points at, so moving along the list is just P = CUR.LINK.
+
+    Program: links three nodes out of order, then prints their names and
+             values.  "ONE=01 TWO=02 SIX=06"
+*/
+
+PUTC: PROCEDURE (CH) REGS(C) AT (0F809H); DECLARE CH BYTE; END PUTC;
+HEXB: PROCEDURE (B)  REGS(A) AT (0F815H); DECLARE B  BYTE; END HEXB;
+
+DECLARE NODE(3) STRUCTURE (LINK ADDRESS, NAME(3) BYTE, VALUE BYTE)
+    INITIAL(0, 'ONE', 1,
+            0, 'SIX', 6,
+            0, 'TWO', 2);
+
+DECLARE P   ADDRESS;
+DECLARE CUR BASED P STRUCTURE (LINK ADDRESS, NAME(3) BYTE, VALUE BYTE);
+DECLARE I   BYTE;
+
+NODE(0).LINK = .NODE(2);
+NODE(2).LINK = .NODE(1);
+
+P = .NODE;
+DO WHILE P <> 0;
+    DO I = 0 TO 2;
+        CALL PUTC(CUR.NAME(I));
+    END;
+    CALL PUTC(3DH);
+    CALL HEXB(CUR.VALUE);
+    CALL PUTC(20H);
+    P = CUR.LINK;
+END;

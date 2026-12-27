@@ -168,3 +168,8 @@ test("byte *, /, MOD helpers compute correct results under rk86", () => {
     const out = runUnderRk86(bin);
     expect(out).toMatch(/73 04 03/);
 }, 20_000);
+
+test("list.plm: walks a linked list of structures", () => {
+    const out = runUnderRk86(compileToBin("docs/examples/list.plm"));
+    expect(out).toMatch(/ONE=01 TWO=02 SIX=06/);
+}, 20_000);

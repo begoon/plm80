@@ -4,7 +4,15 @@ export type PlmType =
     | { kind: "byte" }
     | { kind: "word" }
     | { kind: "address" }
-    | { kind: "array"; element: "byte" | "word" | "address"; size: number };
+    | { kind: "array"; element: "byte" | "word" | "address"; size: number }
+    // `count` is present for an array of structures.
+    | { kind: "struct"; members: Member[]; stride: number; count?: number };
+
+export type Member = {
+    name: string;
+    type: Exclude<PlmType, { kind: "struct" }>;
+    offset: number;
+};
 
 export type Program = { kind: "program"; items: Item[]; pos: Pos };
 export type Item = Decl | Proc | Stmt;
@@ -69,7 +77,18 @@ export type NullStmt = { kind: "null"; pos: Pos };
 
 export type LValue =
     | { kind: "ref"; name: string; pos: Pos }
-    | { kind: "index"; name: string; index: Expr; pos: Pos };
+    | { kind: "index"; name: string; index: Expr; pos: Pos }
+    | MemberRef;
+
+// NAME.MEMBER, NAME(index).MEMBER, NAME.MEMBER(memberIndex), ...
+export type MemberRef = {
+    kind: "member";
+    name: string;
+    index?: Expr;
+    member: string;
+    memberIndex?: Expr;
+    pos: Pos;
+};
 
 export type Expr =
     | { kind: "num"; value: number; pos: Pos }
@@ -79,7 +98,9 @@ export type Expr =
     | { kind: "call"; name: string; args: Expr[]; pos: Pos }
     | { kind: "bin"; op: BinOp; lhs: Expr; rhs: Expr; pos: Pos }
     | { kind: "un"; op: UnOp; arg: Expr; pos: Pos }
-    | { kind: "addrOf"; name: string; pos: Pos }
+    | MemberRef
+    // `target` is present when more than a plain name follows the dot.
+    | { kind: "addrOf"; name: string; target?: LValue; pos: Pos }
     | { kind: "builtin"; name: BuiltinName; args: Expr[]; pos: Pos };
 
 export type BuiltinName = "LOW" | "HIGH" | "SHR" | "SHL" | "ROR" | "ROL";

@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, Decl, Expr, IfStmt, Item, LValue, PlmType, Proc,
+    AssignStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
     Program, Stmt,
 } from "./ast.ts";
 
@@ -11,6 +11,7 @@ export type ResolvedType =
     | { kind: "word" }
     | { kind: "address" }
     | { kind: "array"; element: ScalarKind; size: number }
+    | { kind: "structure" }
     | { kind: "string"; length: number }
     | { kind: "proc"; params: ScalarKind[]; return?: ScalarKind };
 
@@ -49,6 +50,7 @@ export type Resolution = {
     sigOf: Map<Proc, ProcSig>;
     // Direct calls made by each procedure; the key null is the main program.
     calls: Map<Proc | null, Map<Proc, Pos>>;
+    memberOf: Map<MemberRef, Member>;
     // The pointer behind each BASED variable.
     baseOf: Map<Decl, Sym>;
     // Procedures whose address is taken; they may be called from anywhere.
@@ -71,6 +73,7 @@ export function analyze(program: Program): Resolution {
         calls: new Map(),
         addressTaken: new Set(),
         baseOf: new Map(),
+        memberOf: new Map(),
     };
     const a = new Analyzer(res);
     a.program(program);
@@ -283,7 +286,7 @@ class Analyzer {
                 if (sym.kind !== "var" && sym.kind !== "param") {
                     throw new SemaError(`'${s.var}' is not assignable`, s.pos);
                 }
-                if (sym.decl.type.kind === "array") {
+                if (sym.decl.type.kind === "array" || sym.decl.type.kind === "struct") {
                     throw new SemaError(`loop variable '${s.var}' must be scalar`, s.pos);
                 }
                 if (sym.decl.based !== undefined) throw new SemaError(`loop variable '${s.var}' cannot be BASED`, s.pos);
@@ -346,7 +349,11 @@ class Analyzer {
             if (sym.kind === "proc") throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
             if (sym.kind === "label") throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
             this.res.symOf.set(t, sym);
-            if (t.kind === "index") {
+            if (t.kind === "member") {
+                this.typeMember(t, scope, false);
+            } else if (sym.decl.type.kind === "struct") {
+                throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
+            } else if (t.kind === "index") {
                 if (sym.decl.type.kind !== "array") {
                     throw new SemaError(`'${t.name}' is not an array`, t.pos);
                 }
@@ -358,6 +365,28 @@ class Analyzer {
             }
         }
         this.typeExpr(s.value, scope);
+    }
+
+    // Resolves NAME(i).MEMBER(j).  An address may leave out the last index.
+    private typeMember(e: MemberRef, scope: Scope, forAddress: boolean): ScalarKind {
+        const sym = scope.lookup(e.name);
+        if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
+        if (sym.kind !== "var" || sym.decl.type.kind !== "struct") {
+            throw new SemaError(`'${e.name}' is not a STRUCTURE`, e.pos);
+        }
+        this.res.symOf.set(e, sym);
+        const { members, count } = sym.decl.type;
+        const member = members.find((m) => m.name === e.member);
+        if (!member) throw new SemaError(`structure '${e.name}' has no member '${e.member}'`, e.pos);
+        this.res.memberOf.set(e, member);
+        if (count === undefined && e.index) throw new SemaError(`'${e.name}' is not an array of structures`, e.pos);
+        if (count !== undefined && !e.index) throw new SemaError(`'${e.name}' is an array of structures and needs an index`, e.pos);
+        const isArray = member.type.kind === "array";
+        if (!isArray && e.memberIndex) throw new SemaError(`member '${e.member}' is not an array`, e.pos);
+        if (isArray && !e.memberIndex && !forAddress) throw new SemaError(`array member '${e.member}' needs an index`, e.pos);
+        if (e.index) this.typeExpr(e.index, scope);
+        if (e.memberIndex) this.typeExpr(e.memberIndex, scope);
+        return member.type.kind === "array" ? member.type.element : member.type.kind;
     }
 
     private typeExpr(e: Expr, scope: Scope): ResolvedType {
@@ -387,8 +416,12 @@ class Analyzer {
                     this.recordCall(sym.proc, e.pos);
                     return { kind: sym.sig.return };
                 }
+                if (sym.decl.type.kind === "struct") {
+                    throw new SemaError(`structure '${e.name}' has no value; name one of its members`, e.pos);
+                }
                 return toResolved(sym.decl.type);
             }
+            case "member": return { kind: this.typeMember(e, scope, false) };
             case "index": {
                 const sym = scope.lookup(e.name);
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
@@ -451,6 +484,16 @@ class Analyzer {
                     throw new SemaError(`cannot take address of '${e.name}'`, e.pos);
                 }
                 if (sym.kind === "proc") this.res.addressTaken.add(sym.proc);
+                const t = e.target;
+                if (t?.kind === "member") this.typeMember(t, scope, true);
+                else if (t?.kind === "index") {
+                    const type = sym.kind === "proc" ? undefined : sym.decl.type;
+                    if (type?.kind !== "array" && !(type?.kind === "struct" && type.count !== undefined)) {
+                        throw new SemaError(`'${e.name}' is not an array`, e.pos);
+                    }
+                    this.res.symOf.set(t, sym);
+                    this.typeExpr(t.index, scope);
+                }
                 return { kind: "address" };
             }
             case "un":
@@ -481,6 +524,7 @@ export function canReach(res: Resolution, from: Proc, to: Proc, seen = new Set<P
 }
 
 function scalarOf(t: PlmType, pos: Pos, allowScalarOnly: boolean): ScalarKind {
+    if (t.kind === "struct") throw new SemaError(`a parameter cannot be a STRUCTURE; pass its address`, pos);
     if (t.kind === "array") {
         if (allowScalarOnly) throw new SemaError(`array not allowed here`, pos);
         return t.element;
@@ -488,7 +532,7 @@ function scalarOf(t: PlmType, pos: Pos, allowScalarOnly: boolean): ScalarKind {
     return t.kind;
 }
 
-function toResolved(t: PlmType): ResolvedType {
+function toResolved(t: Exclude<PlmType, { kind: "struct" }>): ResolvedType {
     if (t.kind === "array") return { kind: "array", element: t.element, size: t.size };
     return { kind: t.kind };
 }

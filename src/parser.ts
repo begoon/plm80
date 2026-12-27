@@ -1,6 +1,6 @@
 import type { Keyword, Pos, Token } from "./token.ts";
 import type {
-    BinOp, Decl, Expr, IterStmt, Item, LValue, PlmType, Proc, Program, Stmt,
+    BinOp, Decl, Expr, IterStmt, Item, LValue, Member, MemberRef, PlmType, Proc, Program, Stmt,
 } from "./ast.ts";
 
 export class ParseError extends Error {
@@ -182,7 +182,7 @@ class Parser {
                 throw new ParseError(`BASED not allowed with multi-name DECLARE; declare names separately`, kw.pos);
             }
         }
-        const type = this.typeSpec();
+        const type = this.typeSpec(this.dimension());
         if (based !== undefined && (this.isKw("AT") || this.isKw("INITIAL"))) {
             throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
         }
@@ -258,24 +258,67 @@ class Parser {
         return this.numValue(t);
     }
 
-    private typeSpec(): PlmType {
+    // "(n)" after a name or a type, if present.
+    private dimension(): number | undefined {
+        if (!this.isPunct("(")) return undefined;
+        this.eatPunct("(");
+        const size = this.at();
+        if (size.kind !== "number") throw new ParseError(`array size must be a numeric literal`, size.pos);
+        this.i++;
+        this.eatPunct(")");
+        return this.numValue(size);
+    }
+
+    // The size may come before the type, as in Intel PL/M (`BUF(16) BYTE`),
+    // or after it (`BUF BYTE(16)`).
+    private typeSpec(before: number | undefined): PlmType {
+        const t = this.at();
+        const size = (): number | undefined => {
+            const at = this.at().pos, after = this.dimension();
+            if (after !== undefined && before !== undefined) throw new ParseError(`array size given twice`, at);
+            return after ?? before;
+        };
+        if (this.isKw("STRUCTURE")) {
+            this.eatKw("STRUCTURE");
+            const { members, stride } = this.structMembers();
+            const count = size();
+            return { kind: "struct", members, stride, ...(count !== undefined ? { count } : {}) };
+        }
         let element: "byte" | "word" | "address";
-        if (this.isKw("BYTE")) { this.eatKw("BYTE"); element = "byte"; }
-        else if (this.isKw("WORD")) { this.eatKw("WORD"); element = "word"; }
-        else if (this.isKw("ADDRESS")) { this.eatKw("ADDRESS"); element = "address"; }
-        else {
-            const t = this.at();
-            throw new ParseError(`expected BYTE/WORD/ADDRESS, got '${t.text}'`, t.pos);
-        }
-        if (this.isPunct("(")) {
-            this.eatPunct("(");
-            const size = this.at();
-            if (size.kind !== "number") throw new ParseError(`array size must be a numeric literal`, size.pos);
-            this.i++;
-            this.eatPunct(")");
-            return { kind: "array", element, size: this.numValue(size) };
-        }
-        return { kind: element };
+        if (this.isKw("BYTE")) element = "byte";
+        else if (this.isKw("WORD")) element = "word";
+        else if (this.isKw("ADDRESS")) element = "address";
+        else throw new ParseError(`expected BYTE/WORD/ADDRESS/STRUCTURE, got '${t.text}'`, t.pos);
+        this.i++;
+        const n = size();
+        return n === undefined ? { kind: element } : { kind: "array", element, size: n };
+    }
+
+    private structMembers(): { members: Member[]; stride: number } {
+        const members: Member[] = [];
+        let stride = 0;
+        this.eatPunct("(");
+        do {
+            if (members.length > 0) this.eatPunct(",");
+            const names: Token[] = [];
+            if (this.isPunct("(")) {
+                this.eatPunct("(");
+                names.push(this.eatIdent());
+                while (this.isPunct(",")) { this.eatPunct(","); names.push(this.eatIdent()); }
+                this.eatPunct(")");
+            } else names.push(this.eatIdent());
+            const at = this.at().pos;
+            const type = this.typeSpec(this.dimension());
+            if (type.kind === "struct") throw new ParseError(`a STRUCTURE cannot contain another STRUCTURE`, at);
+            for (const n of names) {
+                if (members.some((m) => m.name === n.text)) throw new ParseError(`duplicate member '${n.text}'`, n.pos);
+                members.push({ name: n.text, type, offset: stride });
+                const element = type.kind === "array" ? type.element : type.kind;
+                stride += (element === "byte" ? 1 : 2) * (type.kind === "array" ? type.size : 1);
+            }
+        } while (this.isPunct(","));
+        this.eatPunct(")");
+        return { members, stride };
     }
 
     private statement(): Stmt {
@@ -407,13 +450,28 @@ class Parser {
 
     private lvalue(): LValue {
         const name = this.eatIdent();
-        if (this.isPunct("(")) {
-            this.eatPunct("(");
-            const index = this.expression();
-            this.eatPunct(")");
-            return { kind: "index", name: name.text, index, pos: name.pos };
-        }
+        const index = this.isPunct("(") ? this.parenExpr() : undefined;
+        if (this.isPunct(".")) return this.memberRef(name, index);
+        if (index) return { kind: "index", name: name.text, index, pos: name.pos };
         return { kind: "ref", name: name.text, pos: name.pos };
+    }
+
+    private parenExpr(): Expr {
+        this.eatPunct("(");
+        const e = this.expression();
+        this.eatPunct(")");
+        return e;
+    }
+
+    // The part after NAME or NAME(index), starting at the dot.
+    private memberRef(name: Token, index: Expr | undefined): MemberRef {
+        this.eatPunct(".");
+        const member = this.eatIdent().text;
+        const memberIndex = this.isPunct("(") ? this.parenExpr() : undefined;
+        return {
+            kind: "member", name: name.text, member, pos: name.pos,
+            ...(index ? { index } : {}), ...(memberIndex ? { memberIndex } : {}),
+        };
     }
 
     expression(): Expr { return this.orExpr(); }
@@ -512,8 +570,11 @@ class Parser {
         if (this.isPunct(".")) {
             const dot = this.at();
             this.eatPunct(".");
-            const id = this.eatIdent();
-            return { kind: "addrOf", name: id.text, pos: dot.pos };
+            const target = this.lvalue();
+            return {
+                kind: "addrOf", name: target.name, pos: dot.pos,
+                ...(target.kind === "ref" ? {} : { target }),
+            };
         }
         if (t.kind === "kw" && this.isBuiltin(t.text)) {
             const name = t.text as import("./ast.ts").BuiltinName;
@@ -541,8 +602,13 @@ class Parser {
                     while (this.isPunct(",")) { this.eatPunct(","); args.push(this.expression()); }
                 }
                 this.eatPunct(")");
+                if (this.isPunct(".")) {
+                    if (args.length !== 1) throw new ParseError(`'${t.text}' requires a single index`, t.pos);
+                    return this.memberRef(t, args[0]);
+                }
                 return { kind: "call", name: t.text, args, pos: t.pos };
             }
+            if (this.isPunct(".")) return this.memberRef(t, undefined);
             return { kind: "ref", name: t.text, pos: t.pos };
         }
         throw new ParseError(`unexpected '${t.text}'`, t.pos);

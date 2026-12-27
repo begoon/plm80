@@ -27,6 +27,11 @@ const BYTES = { X: 0, Y: 0, Z: 0 };
 const WORDS = { U: 0, V: 0, W: 0 };
 const BA = [3, 200, 77, 255, 0, 128, 19, 64];
 const WA = [1000, 65535, 0, 256, 255, 40000, 7, 32768];
+// ST(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE); PST is the same, BASED.
+const ST = [0, 1, 2, 3].map((i) => ({ B: 60 * i + 5, W: [9, 700, 65000, 256][i]!, N: [i, 128 + i, 255 - i] }));
+const ST_INIT = (): string => ST.map((s) => [s.B, s.W, ...s.N].join(", ")).join(", ");
+const ST_DECL = `
+        DECLARE PTR ADDRESS; DECLARE PST BASED PTR (4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE);`;
 
 function gen(rand: (n: number) => number, depth: number): Node {
     const pick = <T>(xs: readonly T[]): T => xs[rand(xs.length)]!;
@@ -51,13 +56,22 @@ function gen(rand: (n: number) => number, depth: number): Node {
         }
     };
     if (depth === 0) return leaf();
-    const kind = rand(12);
+    const kind = rand(13);
     if (kind === 0) return leaf();
     if (kind === 1) {
         const wide = rand(2) === 1, table = wide ? WA : BA;
         const off = rand(4), name = pick(["I", "J"] as const), i = { I: 1, J: 4 }[name];
         const text = `${wide ? "WA" : "BA"}(${rand(3) === 0 ? String(i + off) : off ? `${name} + ${off}` : name})`;
         return { text, width: wide ? 16 : 8, eval: (w) => mask(table[i + off]!, w) };
+    }
+    if (kind === 8) {
+        const ptr = rand(2) === 1 ? "PST" : "ST", i = rand(4), j = rand(3), m = pick(["B", "W", "N"] as const);
+        const outer = i > 0 && rand(2) === 1 ? (i === 1 ? "I" : `I + ${i - 1}`) : String(i);
+        const inner = j > 0 && rand(2) === 1 ? (j === 1 ? "I" : `${j - 1} + I`) : String(j);
+        return {
+            text: `${ptr}(${outer}).${m}${m === "N" ? `(${inner})` : ""}`, width: m === "W" ? 16 : 8,
+            eval: (w) => mask(m === "N" ? ST[i]!.N[j]! : ST[i]![m], w),
+        };
     }
     const a = gen(rand, depth - 1);
     if (kind === 2) {
@@ -133,8 +147,9 @@ function program(e: string): string {
         DECLARE (X, Y, Z, I, J) BYTE; DECLARE (U, V, W) ADDRESS;
         DECLARE (${counts.map((n) => `N${n}`).join(", ")}) BYTE;
         DECLARE BA BYTE(8) INITIAL(${BA.join(", ")}); DECLARE WA ADDRESS(8) INITIAL(${WA.join(", ")});
+        DECLARE ST(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) INITIAL(${ST_INIT()}); ${ST_DECL}
         ID: PROCEDURE(A, B) ADDRESS; DECLARE (A, B) ADDRESS; RETURN A - B; END ID;
-        ${init} I = 1; J = 4; ${counts.map((n) => `N${n} = ${n};`).join(" ")}
+        PTR = .ST; ${init} I = 1; J = 4; ${counts.map((n) => `N${n} = ${n};`).join(" ")}
         R = ${e};
         Q = 0 + (${e});
         OUT(I + 1) = ${e};
@@ -199,6 +214,17 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         const steps = Array.from({ length: 1 + rand(n) }, () => genStmt(rand, depth - 1, loops));
         return { text: `DO; ${steps.map((s) => s.text).join(" ")} END;`, run: () => steps.forEach((s) => s.run()) };
     };
+    if (rand(8) === 0) {
+        const e = value(), i = pick(B_NAMES), m = pick(["B", "W", "N"] as const), ptr = pick(["ST", "PST"]);
+        const j = pick([0, 1, 2]);
+        return {
+            text: `${ptr}(${i} AND 3).${m}${m === "N" ? `(${j === 1 ? "I" : j})` : ""} = ${e.text};`,
+            run: () => {
+                const v = e.eval(m === "W" ? 16 : 8), s = ST[BYTES[i] & 3]!;
+                if (m === "N") s.N[j] = v; else s[m] = v;
+            },
+        };
+    }
     switch (depth > 0 ? rand(10) : rand(6)) {
         case 0: case 1: {
             const t = pick(B_NAMES), e = value();
@@ -260,36 +286,44 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
 
 test(`${CASES} random programs match the reference interpreter`, () => {
     const rand = rng(SEED + 1000);
-    const ba = [...BA], wa = [...WA];
+    const ba = [...BA], wa = [...WA], st = structuredClone(ST);
     let checked = 0;
     for (let n = 0; n < CASES; n++) {
         for (const k of B_NAMES) BYTES[k] = rand(256);
         for (const k of W_NAMES) WORDS[k] = rand(65536);
         BA.splice(0, 8, ...ba);
         WA.splice(0, 8, ...wa);
+        ST.splice(0, 4, ...structuredClone(st));
         const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
         const text = body.map((s) => s.text).join("\n");
         const src = `
             DECLARE OUT ADDRESS(6) AT (0E000H); DECLARE BOUT BYTE(8) AT (0E010H); DECLARE WOUT ADDRESS(8) AT (0E020H);
             DECLARE (X, Y, Z, I, J, K0, K1, K2, N0, N1, N2, N3, N4, N5, N6, N7) BYTE; DECLARE (U, V, W) ADDRESS;
             DECLARE BA BYTE(8) INITIAL(${BA.join(", ")}); DECLARE WA ADDRESS(8) INITIAL(${WA.join(", ")});
+            DECLARE ST(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) INITIAL(${ST_INIT()}); ${ST_DECL}
+            DECLARE SOUT(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) AT (0E040H);
             ID: PROCEDURE(A, B) ADDRESS; DECLARE (A, B) ADDRESS; RETURN A - B; END ID;
             SETX: PROCEDURE(B); DECLARE B BYTE; X = B; IF B <= 100 THEN RETURN; U = B; END SETX;
             ${Object.entries({ ...BYTES, ...WORDS }).map(([k, v]) => `${k} = ${v};`).join(" ")}
-            I = 1; J = 4; ${ba.map((_, i) => `N${i} = ${i};`).join(" ")}
+            PTR = .ST; I = 1; J = 4; ${ba.map((_, i) => `N${i} = ${i};`).join(" ")}
             ${text}
             OUT(0) = X; OUT(1) = Y; OUT(2) = Z; OUT(3) = U; OUT(4) = V; OUT(5) = W;
-            DO I = 0 TO 7; BOUT(I) = BA(I); WOUT(I) = WA(I); END;`;
+            DO I = 0 TO 7; BOUT(I) = BA(I); WOUT(I) = WA(I); END;
+            DO I = 0 TO 3;
+                SOUT(I).B = ST(I).B; SOUT(I).W = ST(I).W;
+                DO J = 0 TO 2; SOUT(I).N(J) = ST(I).N(J); END;
+            END;`;
         divByZero = false;
         body.forEach((s) => s.run());
         if (divByZero) continue;
         checked++;
-        const want = [BYTES.X, BYTES.Y, BYTES.Z, WORDS.U, WORDS.V, WORDS.W, ...BA, ...WA];
+        const want = [BYTES.X, BYTES.Y, BYTES.Z, WORDS.U, WORDS.V, WORDS.W, ...BA, ...WA,
+            ...ST.flatMap((s) => [s.B, s.W & 255, s.W >> 8, ...s.N])];
         let got: unknown;
         try {
             const r = runPlm(src, 50_000_000);
             const words = (at: number, k: number): number[] => Array.from({ length: k }, (_, i) => r.word(at + 2 * i));
-            got = [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8)];
+            got = [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8), ...r.mem.subarray(0xe040, 0xe058)];
         } catch (err) { got = String(err); }
         expect([`program ${n}:\n${text}`, got]).toEqual([`program ${n}:\n${text}`, want]);
     }

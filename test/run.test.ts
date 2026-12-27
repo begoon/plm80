@@ -239,3 +239,78 @@ describe("BASED variables", () => {
         ]) expect(() => runPlm(src)).toThrow(/BASED|base/);
     });
 });
+
+describe("STRUCTURE", () => {
+    const PTS = "DECLARE PTS(4) STRUCTURE (X BYTE, Y ADDRESS, N(3) BYTE, V(2) ADDRESS) AT (0E100H);"; // stride 10
+    test("members of a single structure", () => {
+        const r = runPlm(`${VARS} DECLARE S STRUCTURE (A BYTE, B ADDRESS, C BYTE) AT (0E100H);
+            S.A = 1; S.B = 1234H; S.C = 3; S.A = S.A + 1; R = S.B + S.C; Q = LOW(S.B);`);
+        expect([...r.mem.subarray(0xe100, 0xe104)]).toEqual([2, 0x34, 0x12, 3]);
+        expect([r.word(R), r.byte(Q)]).toEqual([0x1237, 0x34]);
+    });
+    test("arrays of structures with array members", () => {
+        const r = runPlm(`${VARS} ${PTS}
+            DO X = 0 TO 3;
+                PTS(X).X = X; PTS(X).Y = X * 100; PTS(X).V(1) = 500 + X;
+                DO Y = 0 TO 2; PTS(X).N(Y) = X * 16 + Y; END;
+            END;
+            X = 2; Y = 1;
+            R = PTS(X + 1).Y + PTS(X).V(Y);
+            Q = PTS(X - 1).N(Y + 1) + PTS(3).N(0);
+            PTS(X).N(Y) = PTS(X).N(Y) + 1; NEXT = PTS(2).N(1);`);
+        for (let i = 0; i < 4; i++) {
+            const at = 0xe100 + i * 10;
+            expect([r.byte(at), r.word(at + 1), r.word(at + 8)]).toEqual([i, i * 100, 500 + i]);
+        }
+        expect([r.word(R), r.byte(Q), r.byte(NEXT)]).toEqual([802, 0x12 + 0x30, 0x22]);
+    });
+    test("a stride too awkward for shifts, with nested calls in the indexes", () => {
+        const r = runPlm(`${VARS} DECLARE T(3) STRUCTURE (PAD(218) BYTE, W ADDRESS(2), Z(33) BYTE) AT (0E100H);
+            ID: PROCEDURE(N) BYTE; DECLARE N BYTE; RETURN N; END ID;
+            X = 2; Y = 1;
+            T(X).W(Y) = 4660; T(ID(2)).Z(ID(X)) = 9; R = T(ID(X)).W(ID(ID(1))); Q = T(X).Z(X);`);
+        expect([r.word(R), r.byte(Q), r.word(0xe100 + 510 + 220)]).toEqual([4660, 9, 4660]);
+    });
+    test("BASED structures and address-of", () => {
+        const r = runPlm(`${VARS} ${PTS} DECLARE P ADDRESS;
+            DECLARE PT BASED P STRUCTURE (X BYTE, Y ADDRESS, N(3) BYTE, V(2) ADDRESS);
+            X = 2; Y = 1;
+            P = .PTS(X); PT.X = 7; PT.Y = 1000; PT.N(Y) = 8; PT.V(Y) = PT.Y + 1;
+            R = .PT.N(Y) - .PTS; Q = .PTS(1).Y - .PTS; NEXT = .PTS(X).N - .PTS(X);`);
+        expect([r.byte(0xe114), r.word(0xe115), r.byte(0xe118), r.word(0xe11c)]).toEqual([7, 1000, 8, 1001]);
+        expect([r.word(R), r.byte(Q), r.byte(NEXT)]).toEqual([24, 11, 3]);
+    });
+    test("linked list", () => {
+        expect(word(`DECLARE NODE(3) STRUCTURE (LINK ADDRESS, VAL BYTE);
+            DECLARE P ADDRESS; DECLARE C BASED P STRUCTURE (LINK ADDRESS, VAL BYTE);
+            NODE(0).LINK = .NODE(2); NODE(2).LINK = .NODE(1); NODE(1).LINK = 0;
+            NODE(0).VAL = 1; NODE(1).VAL = 2; NODE(2).VAL = 3;
+            P = .NODE; R = 0;
+            DO WHILE P <> 0; R = R * 10 + C.VAL; P = C.LINK; END;`)).toBe(132);
+    });
+    test("INITIAL fills members in order", () => {
+        expect(word(`DECLARE T(2) STRUCTURE (NAME(3) BYTE, W ADDRESS) INITIAL('AB', 0, 1000, 'CD', 0, 2000);
+            Q = T(1).NAME(1); R = T(0).W + T(1).W + T(0).NAME(0);`)).toBe(3065);
+        expect(() => runPlm("DECLARE S STRUCTURE (A BYTE) INITIAL(1, 2);")).toThrow(/too many INITIAL/);
+    });
+    test("mistakes are reported", () => {
+        const s = "DECLARE S STRUCTURE (A BYTE, B(2) BYTE); DECLARE T(2) STRUCTURE (A BYTE); DECLARE X BYTE;";
+        for (const [src, msg] of [
+            ["X = S;", /has no value/], ["S = 1;", /assign to a member/], ["X = S.Z;", /no member 'Z'/],
+            ["X = T.A;", /needs an index/], ["X = S(1).A;", /not an array of structures/], ["X = S.B;", /needs an index/],
+            ["X = S.A(1);", /not an array/], ["X = X.A;", /not a STRUCTURE/], ["DO T = 1 TO 2; END;", /must be scalar/],
+            ["DECLARE U STRUCTURE (A BYTE, A BYTE);", /duplicate member/],
+            ["DECLARE U STRUCTURE (A STRUCTURE (B BYTE));", /cannot contain/],
+            ["P: PROCEDURE(Q); DECLARE Q STRUCTURE (A BYTE); END P;", /pass its address/],
+            ["DECLARE U(2) BYTE(3);", /size given twice/],
+        ] as const) expect(() => runPlm(s + src)).toThrow(msg);
+    });
+});
+
+test("array size before the type, as in Intel PL/M", () => {
+    expect(byte("DECLARE A(3) BYTE INITIAL(1, 2, 3); DECLARE (B, C)(2) ADDRESS; B(1) = 4; C(1) = 5; Q = A(2) + B(1) + C(1);")).toBe(12);
+});
+
+test("address of an array element", () => {
+    expect(word("DECLARE A(9) ADDRESS AT (0E100H); X = 3; R = .A(X + 1) + (.A(2) - .A);")).toBe(0xe10c);
+});
