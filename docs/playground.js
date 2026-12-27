@@ -1417,7 +1417,7 @@ class Parser {
         throw new ParseError(`BASED not allowed with multi-name DECLARE; declare names separately`, kw.pos);
       }
     }
-    const type = this.typeSpec();
+    const type = this.typeSpec(this.dimension());
     if (based !== undefined && (this.isKw("AT") || this.isKw("INITIAL"))) {
       throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
     }
@@ -1496,31 +1496,76 @@ class Parser {
       this.eatPunct(")");
     return this.numValue(t);
   }
-  typeSpec() {
+  dimension() {
+    if (!this.isPunct("("))
+      return;
+    this.eatPunct("(");
+    const size = this.at();
+    if (size.kind !== "number")
+      throw new ParseError(`array size must be a numeric literal`, size.pos);
+    this.i++;
+    this.eatPunct(")");
+    return this.numValue(size);
+  }
+  typeSpec(before) {
+    const t = this.at();
+    const size = () => {
+      const at = this.at().pos, after = this.dimension();
+      if (after !== undefined && before !== undefined)
+        throw new ParseError(`array size given twice`, at);
+      return after ?? before;
+    };
+    if (this.isKw("STRUCTURE")) {
+      this.eatKw("STRUCTURE");
+      const { members, stride } = this.structMembers();
+      const count = size();
+      return { kind: "struct", members, stride, ...count !== undefined ? { count } : {} };
+    }
     let element;
-    if (this.isKw("BYTE")) {
-      this.eatKw("BYTE");
+    if (this.isKw("BYTE"))
       element = "byte";
-    } else if (this.isKw("WORD")) {
-      this.eatKw("WORD");
+    else if (this.isKw("WORD"))
       element = "word";
-    } else if (this.isKw("ADDRESS")) {
-      this.eatKw("ADDRESS");
+    else if (this.isKw("ADDRESS"))
       element = "address";
-    } else {
-      const t = this.at();
-      throw new ParseError(`expected BYTE/WORD/ADDRESS, got '${t.text}'`, t.pos);
-    }
-    if (this.isPunct("(")) {
-      this.eatPunct("(");
-      const size = this.at();
-      if (size.kind !== "number")
-        throw new ParseError(`array size must be a numeric literal`, size.pos);
-      this.i++;
-      this.eatPunct(")");
-      return { kind: "array", element, size: this.numValue(size) };
-    }
-    return { kind: element };
+    else
+      throw new ParseError(`expected BYTE/WORD/ADDRESS/STRUCTURE, got '${t.text}'`, t.pos);
+    this.i++;
+    const n = size();
+    return n === undefined ? { kind: element } : { kind: "array", element, size: n };
+  }
+  structMembers() {
+    const members = [];
+    let stride = 0;
+    this.eatPunct("(");
+    do {
+      if (members.length > 0)
+        this.eatPunct(",");
+      const names = [];
+      if (this.isPunct("(")) {
+        this.eatPunct("(");
+        names.push(this.eatIdent());
+        while (this.isPunct(",")) {
+          this.eatPunct(",");
+          names.push(this.eatIdent());
+        }
+        this.eatPunct(")");
+      } else
+        names.push(this.eatIdent());
+      const at = this.at().pos;
+      const type = this.typeSpec(this.dimension());
+      if (type.kind === "struct")
+        throw new ParseError(`a STRUCTURE cannot contain another STRUCTURE`, at);
+      for (const n of names) {
+        if (members.some((m) => m.name === n.text))
+          throw new ParseError(`duplicate member '${n.text}'`, n.pos);
+        members.push({ name: n.text, type, offset: stride });
+        const element = type.kind === "array" ? type.element : type.kind;
+        stride += (element === "byte" ? 1 : 2) * (type.kind === "array" ? type.size : 1);
+      }
+    } while (this.isPunct(","));
+    this.eatPunct(")");
+    return { members, stride };
   }
   statement() {
     const t = this.at();
@@ -1664,13 +1709,31 @@ class Parser {
   }
   lvalue() {
     const name = this.eatIdent();
-    if (this.isPunct("(")) {
-      this.eatPunct("(");
-      const index = this.expression();
-      this.eatPunct(")");
+    const index = this.isPunct("(") ? this.parenExpr() : undefined;
+    if (this.isPunct("."))
+      return this.memberRef(name, index);
+    if (index)
       return { kind: "index", name: name.text, index, pos: name.pos };
-    }
     return { kind: "ref", name: name.text, pos: name.pos };
+  }
+  parenExpr() {
+    this.eatPunct("(");
+    const e = this.expression();
+    this.eatPunct(")");
+    return e;
+  }
+  memberRef(name, index) {
+    this.eatPunct(".");
+    const member = this.eatIdent().text;
+    const memberIndex = this.isPunct("(") ? this.parenExpr() : undefined;
+    return {
+      kind: "member",
+      name: name.text,
+      member,
+      pos: name.pos,
+      ...index ? { index } : {},
+      ...memberIndex ? { memberIndex } : {}
+    };
   }
   expression() {
     return this.orExpr();
@@ -1768,8 +1831,13 @@ class Parser {
     if (this.isPunct(".")) {
       const dot = this.at();
       this.eatPunct(".");
-      const id = this.eatIdent();
-      return { kind: "addrOf", name: id.text, pos: dot.pos };
+      const target = this.lvalue();
+      return {
+        kind: "addrOf",
+        name: target.name,
+        pos: dot.pos,
+        ...target.kind === "ref" ? {} : { target }
+      };
     }
     if (t.kind === "kw" && this.isBuiltin(t.text)) {
       const name = t.text;
@@ -1803,8 +1871,15 @@ class Parser {
           }
         }
         this.eatPunct(")");
+        if (this.isPunct(".")) {
+          if (args.length !== 1)
+            throw new ParseError(`'${t.text}' requires a single index`, t.pos);
+          return this.memberRef(t, args[0]);
+        }
         return { kind: "call", name: t.text, args, pos: t.pos };
       }
+      if (this.isPunct("."))
+        return this.memberRef(t, undefined);
       return { kind: "ref", name: t.text, pos: t.pos };
     }
     throw new ParseError(`unexpected '${t.text}'`, t.pos);
@@ -1854,7 +1929,8 @@ function analyze(program) {
     sigOf: new Map,
     calls: new Map,
     addressTaken: new Set,
-    baseOf: new Map
+    baseOf: new Map,
+    memberOf: new Map
   };
   const a = new Analyzer(res);
   a.program(program);
@@ -2082,7 +2158,7 @@ class Analyzer {
         if (sym.kind !== "var" && sym.kind !== "param") {
           throw new SemaError(`'${s.var}' is not assignable`, s.pos);
         }
-        if (sym.decl.type.kind === "array") {
+        if (sym.decl.type.kind === "array" || sym.decl.type.kind === "struct") {
           throw new SemaError(`loop variable '${s.var}' must be scalar`, s.pos);
         }
         if (sym.decl.based !== undefined)
@@ -2153,7 +2229,11 @@ class Analyzer {
       if (sym.kind === "label")
         throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
       this.res.symOf.set(t, sym);
-      if (t.kind === "index") {
+      if (t.kind === "member") {
+        this.typeMember(t, scope, false);
+      } else if (sym.decl.type.kind === "struct") {
+        throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
+      } else if (t.kind === "index") {
         if (sym.decl.type.kind !== "array") {
           throw new SemaError(`'${t.name}' is not an array`, t.pos);
         }
@@ -2165,6 +2245,34 @@ class Analyzer {
       }
     }
     this.typeExpr(s.value, scope);
+  }
+  typeMember(e, scope, forAddress) {
+    const sym = scope.lookup(e.name);
+    if (!sym)
+      throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
+    if (sym.kind !== "var" || sym.decl.type.kind !== "struct") {
+      throw new SemaError(`'${e.name}' is not a STRUCTURE`, e.pos);
+    }
+    this.res.symOf.set(e, sym);
+    const { members, count } = sym.decl.type;
+    const member = members.find((m) => m.name === e.member);
+    if (!member)
+      throw new SemaError(`structure '${e.name}' has no member '${e.member}'`, e.pos);
+    this.res.memberOf.set(e, member);
+    if (count === undefined && e.index)
+      throw new SemaError(`'${e.name}' is not an array of structures`, e.pos);
+    if (count !== undefined && !e.index)
+      throw new SemaError(`'${e.name}' is an array of structures and needs an index`, e.pos);
+    const isArray = member.type.kind === "array";
+    if (!isArray && e.memberIndex)
+      throw new SemaError(`member '${e.member}' is not an array`, e.pos);
+    if (isArray && !e.memberIndex && !forAddress)
+      throw new SemaError(`array member '${e.member}' needs an index`, e.pos);
+    if (e.index)
+      this.typeExpr(e.index, scope);
+    if (e.memberIndex)
+      this.typeExpr(e.memberIndex, scope);
+    return member.type.kind === "array" ? member.type.element : member.type.kind;
   }
   typeExpr(e, scope) {
     const cached = this.res.typeOf.get(e);
@@ -2196,8 +2304,13 @@ class Analyzer {
           this.recordCall(sym.proc, e.pos);
           return { kind: sym.sig.return };
         }
+        if (sym.decl.type.kind === "struct") {
+          throw new SemaError(`structure '${e.name}' has no value; name one of its members`, e.pos);
+        }
         return toResolved(sym.decl.type);
       }
+      case "member":
+        return { kind: this.typeMember(e, scope, false) };
       case "index": {
         const sym = scope.lookup(e.name);
         if (!sym)
@@ -2269,6 +2382,17 @@ class Analyzer {
         }
         if (sym.kind === "proc")
           this.res.addressTaken.add(sym.proc);
+        const t = e.target;
+        if (t?.kind === "member")
+          this.typeMember(t, scope, true);
+        else if (t?.kind === "index") {
+          const type = sym.kind === "proc" ? undefined : sym.decl.type;
+          if (type?.kind !== "array" && !(type?.kind === "struct" && type.count !== undefined)) {
+            throw new SemaError(`'${e.name}' is not an array`, e.pos);
+          }
+          this.res.symOf.set(t, sym);
+          this.typeExpr(t.index, scope);
+        }
         return { kind: "address" };
       }
       case "un":
@@ -2304,6 +2428,8 @@ function canReach(res, from, to, seen = new Set) {
   return false;
 }
 function scalarOf(t, pos, allowScalarOnly) {
+  if (t.kind === "struct")
+    throw new SemaError(`a parameter cannot be a STRUCTURE; pass its address`, pos);
   if (t.kind === "array") {
     if (allowScalarOnly)
       throw new SemaError(`array not allowed here`, pos);
@@ -2921,6 +3047,8 @@ class Codegen {
         } else {
           this.text(`${labelName}: ds 2`);
         }
+      } else if (t.kind === "struct") {
+        this.emitStructData(d, t, labelName);
       } else {
         const unit = t.element === "byte" ? 1 : 2;
         if (d.initial) {
@@ -2966,6 +3094,33 @@ class Codegen {
         emitDecl(item);
       }
     }
+  }
+  emitStructData(d, t, label) {
+    const size = t.stride * (t.count ?? 1);
+    if (!d.initial) {
+      this.text(`${label}: ds ${size}`);
+      return;
+    }
+    const slots = Array.from({ length: t.count ?? 1 }).flatMap(() => t.members.flatMap((m) => {
+      const byte = (m.type.kind === "array" ? m.type.element : m.type.kind) === "byte";
+      return Array.from({ length: m.type.kind === "array" ? m.type.size : 1 }, () => byte ? 1 : 2);
+    }));
+    const values = d.initial.flatMap((e) => e.kind !== "str" ? [e] : [...e.value].map((c) => ({ kind: "num", value: c.charCodeAt(0), pos: e.pos })));
+    if (values.length > slots.length) {
+      throw new CodegenError(`too many INITIAL values for '${d.name}': ${values.length} for ${slots.length} items`, d.pos);
+    }
+    this.label(label);
+    let used = 0;
+    for (let i = 0;i < values.length; ) {
+      const unit = slots[i], run = [];
+      for (;i < values.length && slots[i] === unit; i++) {
+        run.push(unit === 1 ? this.constByte(values[i], d.pos) : this.constWord(values[i], d.pos));
+        used += unit;
+      }
+      this.ins(unit === 1 ? "db" : "dw", ...run);
+    }
+    if (used < size)
+      this.ins("ds", String(size - used));
   }
   constByte(e, where) {
     if (e.kind !== "num")
@@ -3056,7 +3211,7 @@ class Codegen {
       if (place)
         this.ins("lxi", "h", place.label);
       else
-        this.emitElementAddr(this.element(t));
+        this.emitAddr(this.locate(t));
       for (let i = 0;i < Math.abs(step); i++)
         this.ins(step > 0 ? "inr" : "dcr", "m");
       return;
@@ -3066,19 +3221,19 @@ class Codegen {
       this.ins(width === "byte" ? "sta" : "shld", place.label);
       return;
     }
-    const el = this.element(t);
+    const el = this.locate(t);
     const c = this.fold(value, width);
     const from = this.place(value);
     if (c !== null) {
       this.checkLiteral(value, width);
-      this.emitElementAddr(el);
+      this.emitAddr(el);
       this.ins("mvi", "m", hex8(c));
       if (width === "word") {
         this.ins("inx", "h");
         this.ins("mvi", "m", hex8(c >> 8));
       }
-    } else if (width === "byte" && from && !this.hasCall(el.index)) {
-      this.emitElementAddr(el);
+    } else if (width === "byte" && from && !el.terms.some((x) => this.hasCall(x.index))) {
+      this.emitAddr(el);
       this.ins("lda", from.label);
       this.ins("mov", "m", "a");
     } else {
@@ -3107,18 +3262,17 @@ class Codegen {
     if (!sym || sym.kind !== "var" && sym.kind !== "param") {
       throw new CodegenError(`cannot resolve assignment target '${t.name}'`, t.pos);
     }
-    const type = sym.decl.type;
-    return (type.kind === "array" ? type.element : type.kind) === "byte" ? "byte" : "word";
+    return this.locate(t).width;
   }
   storeIndexed(t, width) {
-    const el = this.element(t);
-    const inBC = this.keepsBC(el.index);
+    const el = this.locate(t);
+    const inBC = this.addrKeepsBC(el);
     if (width === "byte") {
       if (inBC)
         this.ins("mov", "b", "a");
       else
         this.ins("push", "psw");
-      this.emitElementAddr(el);
+      this.emitAddr(el);
       if (!inBC)
         this.ins("pop", "psw");
       this.ins("mov", "m", inBC ? "b" : "a");
@@ -3129,7 +3283,7 @@ class Codegen {
       this.ins("mov", "c", "l");
     } else
       this.ins("push", "h");
-    this.emitElementAddr(el);
+    this.emitAddr(el);
     if (!inBC)
       this.ins("pop", "d");
     this.ins("mov", "m", inBC ? "c" : "e");
@@ -3170,7 +3324,7 @@ class Codegen {
     if (!sym || sym.kind !== "var" && sym.kind !== "param") {
       throw new CodegenError(`loop variable '${s.var}' not assignable`, s.pos);
     }
-    if (sym.decl.type.kind === "array") {
+    if (sym.decl.type.kind === "array" || sym.decl.type.kind === "struct") {
       throw new CodegenError(`loop variable '${s.var}' must be scalar`, s.pos);
     }
     const width = sym.decl.type.kind === "byte" ? "byte" : "word";
@@ -3467,50 +3621,82 @@ class Codegen {
     const sym = this.res.symOf.get(e);
     if (!sym)
       throw new CodegenError(`unresolved addrOf '${e.name}'`, e.pos);
-    if (sym.kind !== "proc" && sym.kind !== "label" && sym.decl.based !== undefined)
-      return null;
-    const label = this.labels.ofSym(sym);
+    let label;
+    const at = this.addressed(e);
+    if (at) {
+      const known = this.fixedOffset(at);
+      if (known === null)
+        return null;
+      label = offset(this.labels.ofDecl(at.decl), known);
+    } else
+      label = this.labels.ofSym(sym);
     return want === "byte" ? `low(${label})` : label;
   }
-  element(e) {
-    if (e.kind === "ref") {
-      const sym = this.res.symOf.get(e);
-      if (!sym || sym.kind !== "var" || sym.decl.based === undefined || sym.decl.type.kind === "array")
-        return null;
-      const index = { kind: "num", value: 0, pos: e.pos };
-      return { decl: sym.decl, index, width: sym.decl.type.kind === "byte" ? "byte" : "word" };
-    }
-    const index = e.kind === "index" ? e.index : e.kind === "call" ? e.args[0] : undefined;
-    if (!index)
+  locate(e) {
+    if (e.kind !== "ref" && e.kind !== "index" && e.kind !== "call" && e.kind !== "member")
       return null;
     const sym = this.res.symOf.get(e);
-    if (!sym || sym.kind !== "var" && sym.kind !== "param" || sym.decl.type.kind !== "array")
+    if (!sym || sym.kind !== "var" && sym.kind !== "param")
       return null;
-    return { decl: sym.decl, index, width: sym.decl.type.element === "byte" ? "byte" : "word" };
+    const { decl } = sym, { type } = decl;
+    const widthOf = (t) => (t.kind === "array" ? t.element : t.kind) === "byte" ? "byte" : "word";
+    if (e.kind === "member") {
+      const member = this.res.memberOf.get(e);
+      if (!member || type.kind !== "struct")
+        throw new Error("internal: unresolved member");
+      const width = widthOf(member.type), terms = [];
+      if (e.index)
+        terms.push({ index: e.index, unit: type.stride });
+      if (e.memberIndex)
+        terms.push({ index: e.memberIndex, unit: width === "byte" ? 1 : 2 });
+      return { decl, width, offset: member.offset, terms };
+    }
+    const width = widthOf(type);
+    const index = e.kind === "index" ? e.index : e.kind === "call" ? e.args[0] : undefined;
+    if (!index)
+      return { decl, width, offset: 0, terms: [] };
+    const unit = type.kind === "struct" ? type.stride : width === "byte" ? 1 : 2;
+    return { decl, width, offset: 0, terms: [{ index, unit }] };
+  }
+  addressed(e) {
+    if (e.target)
+      return this.locate(e.target);
+    const sym = this.res.symOf.get(e);
+    if (sym?.kind !== "var" && sym?.kind !== "param")
+      return null;
+    return { decl: sym.decl, width: "byte", offset: 0, terms: [] };
+  }
+  fixedOffset(at) {
+    if (at.decl.based !== undefined)
+      return null;
+    let total = at.offset;
+    for (const t of at.terms) {
+      const i = this.fold(t.index, "word");
+      if (i === null)
+        return null;
+      total += i * t.unit;
+    }
+    return total;
   }
   place(e) {
-    if (e.kind === "ref") {
-      const sym = this.res.symOf.get(e);
-      if (!sym || sym.kind !== "var" && sym.kind !== "param")
-        return null;
-      if (sym.decl.type.kind === "array")
-        throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
-      if (sym.decl.based !== undefined)
-        return null;
-      return { label: this.labels.ofSym(sym), width: sym.decl.type.kind === "byte" ? "byte" : "word" };
-    }
-    const el = this.element(e);
-    const i = el && this.fold(el.index, "word");
-    if (!el || i === null || el.decl.based !== undefined)
+    const at = this.locate(e);
+    if (!at)
       return null;
-    return { label: offset(this.labels.ofDecl(el.decl), i * (el.width === "byte" ? 1 : 2)), width: el.width };
+    if (e.kind === "ref" && at.decl.type.kind === "array") {
+      throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
+    }
+    const known = this.fixedOffset(at);
+    return known === null ? null : { label: offset(this.labels.ofDecl(at.decl), known), width: at.width };
   }
   hasCall(e, target) {
     switch (e.kind) {
       case "num":
       case "str":
-      case "addrOf":
         return false;
+      case "addrOf":
+        return this.addressed(e)?.terms.some((t) => this.hasCall(t.index, target)) ?? false;
+      case "member":
+        return this.locate(e).terms.some((t) => this.hasCall(t.index, target));
       case "ref":
       case "call": {
         const sym = this.res.symOf.get(e);
@@ -3532,11 +3718,13 @@ class Codegen {
     return this.fold(e, "word") !== null || this.place(e) !== null;
   }
   keepsBC(e) {
-    if (this.isLeaf(e) || e.kind === "addrOf")
+    if (this.isLeaf(e))
       return true;
-    const el = this.element(e);
+    const el = e.kind === "addrOf" ? this.addressed(e) : this.locate(e);
     if (el)
-      return this.keepsBC(el.index);
+      return this.addrKeepsBC(el);
+    if (e.kind === "addrOf")
+      return true;
     if (e.kind === "un")
       return this.keepsBC(e.arg);
     if (e.kind === "builtin")
@@ -3546,6 +3734,9 @@ class Codegen {
     if (this.isLeaf(e.rhs))
       return this.keepsBC(e.lhs);
     return e.op !== "-" && this.isLeaf(e.lhs) && this.keepsBC(e.rhs);
+  }
+  addrKeepsBC(at) {
+    return at.terms.every((t) => this.keepsBC(t.index) && this.canMulConst(t.unit, "word"));
   }
   lowByteSuffices(e) {
     if (e.kind === "un")
@@ -3558,8 +3749,8 @@ class Codegen {
     const a = this.place(t), b = this.place(e);
     if (a || b)
       return a?.label === b?.label;
-    const x = this.element(t), y = this.element(e);
-    return x !== null && y !== null && x.decl === y.decl && !this.hasCall(x.index) && this.sameExpr(x.index, y.index);
+    const x = this.locate(t), y = this.locate(e);
+    return x !== null && y !== null && x.decl === y.decl && x.offset === y.offset && x.width === y.width && x.terms.length === y.terms.length && x.terms.every((t, i) => !this.hasCall(t.index) && this.sameExpr(t.index, y.terms[i].index));
   }
   sameExpr(a, b) {
     if (a.kind === "num")
@@ -3601,9 +3792,9 @@ class Codegen {
       }
       return;
     }
-    const el = this.element(e);
+    const el = this.locate(e);
     if (el) {
-      this.emitElementAddr(el);
+      this.emitAddr(el);
       if (want === "byte")
         this.ins("mov", "a", "m");
       else if (el.width === "byte") {
@@ -3644,11 +3835,12 @@ class Codegen {
           this.emitUnary(e, want);
         return;
       case "addrOf": {
-        const sym = this.res.symOf.get(e);
-        const pointer = sym?.kind === "var" ? this.res.baseOf.get(sym.decl) : undefined;
-        if (!pointer)
+        const at = this.addressed(e);
+        if (!at)
           throw new CodegenError(`cannot take the address of '${e.name}'`, e.pos);
-        this.ins(want === "byte" ? "lda" : "lhld", this.labels.ofSym(pointer));
+        this.emitAddr(at);
+        if (want === "byte")
+          this.wordToByte();
         return;
       }
       case "str":
@@ -3657,54 +3849,73 @@ class Codegen {
         throw new CodegenError(`cannot evaluate '${e.kind}'`, e.pos);
     }
   }
-  emitElementAddr(el) {
-    const unit = el.width === "byte" ? 1 : 2;
-    let index = el.index, extra = 0;
-    while (index.kind === "bin" && (index.op === "+" || index.op === "-")) {
+  emitAddr(at) {
+    let fixed = at.offset;
+    const terms = [];
+    for (const t of at.terms) {
+      const { rest, constant } = this.splitIndex(t.index);
+      fixed += constant * t.unit;
+      if (rest)
+        terms.push({ index: rest, unit: t.unit });
+    }
+    const pointer = this.res.baseOf.get(at.decl);
+    const label = this.labels.ofDecl(at.decl);
+    if (terms.length === 0) {
+      if (pointer) {
+        this.ins("lhld", this.labels.ofSym(pointer));
+        this.addConst(fixed, "word");
+      } else
+        this.ins("lxi", "h", offset(label, fixed));
+      return;
+    }
+    terms.forEach((t, i) => {
+      if (i > 0)
+        this.ins("push", "h");
+      this.evalExpr(t.index, "word");
+      if (this.canMulConst(t.unit, "word"))
+        this.mulLoaded(t.unit, "word");
+      else {
+        this.ins("lxi", "d", hex16(t.unit));
+        this.callRuntime("rt_mul16");
+      }
+      if (i > 0) {
+        this.ins("pop", "d");
+        this.ins("dad", "d");
+      }
+    });
+    if (pointer) {
+      this.ins("xchg");
+      this.ins("lhld", this.labels.ofSym(pointer));
+      this.ins("dad", "d");
+      this.addConst(fixed, "word");
+      return;
+    }
+    const base = at.decl.at;
+    const distance = base === undefined ? null : base + fixed & 65535;
+    if (distance !== null && distance <= 3) {
+      this.addConst(distance, "word");
+      return;
+    }
+    this.ins("lxi", "d", offset(label, fixed));
+    this.ins("dad", "d");
+  }
+  splitIndex(index) {
+    const c = this.fold(index, "word");
+    if (c !== null)
+      return { constant: c };
+    if (index.kind === "bin" && (index.op === "+" || index.op === "-")) {
       const r = this.fold(index.rhs, "word");
       if (r !== null) {
-        extra += index.op === "+" ? r : -r;
-        index = index.lhs;
-        continue;
+        const s = this.splitIndex(index.lhs);
+        return { ...s, constant: s.constant + (index.op === "+" ? r : -r) };
       }
       const l = index.op === "+" ? this.fold(index.lhs, "word") : null;
-      if (l === null)
-        break;
-      extra += l;
-      index = index.rhs;
-    }
-    const label = this.labels.ofDecl(el.decl);
-    const c = this.fold(index, "word");
-    const pointer = this.res.baseOf.get(el.decl);
-    if (pointer) {
-      if (c === null) {
-        this.evalExpr(index, "word");
-        if (unit === 2)
-          this.ins("dad", "h");
-        this.ins("xchg");
+      if (l !== null) {
+        const s = this.splitIndex(index.rhs);
+        return { ...s, constant: s.constant + l };
       }
-      this.ins("lhld", this.labels.ofSym(pointer));
-      if (c === null)
-        this.ins("dad", "d");
-      this.addConst(((c ?? 0) + extra) * unit, "word");
-      return;
     }
-    if (c !== null) {
-      this.ins("lxi", "h", offset(label, (c + extra) * unit));
-      return;
-    }
-    this.evalExpr(index, "word");
-    if (unit === 2)
-      this.ins("dad", "h");
-    const base = el.decl.at;
-    const distance = base === undefined ? null : base + extra * unit & 65535;
-    if (distance !== null && distance <= 3) {
-      for (let i = 0;i < distance; i++)
-        this.ins("inx", "h");
-      return;
-    }
-    this.ins("lxi", "d", offset(label, extra * unit));
-    this.ins("dad", "d");
+    return { rest: index, constant: 0 };
   }
   emitUnary(e, want) {
     this.evalExpr(e.arg, want);
@@ -3853,12 +4064,20 @@ class Codegen {
     }
   }
   mulConst(lhs, n, want) {
-    const byHigh = want === "word" && (n & 255) === 0;
-    const digits = (byHigh ? n >> 8 : n).toString(2).slice(1);
-    const adds = digits.replaceAll("0", "").length;
-    if (digits.length + adds > (want === "byte" ? 8 : 10))
+    if (!this.canMulConst(n, want))
       return false;
     this.evalExpr(lhs, want);
+    this.mulLoaded(n, want);
+    return true;
+  }
+  canMulConst(n, want) {
+    if (n === 0)
+      return false;
+    const { digits, adds } = mulPlan(n, want);
+    return digits.length + adds <= (want === "byte" ? 8 : 10);
+  }
+  mulLoaded(n, want) {
+    const { digits, adds, byHigh } = mulPlan(n, want);
     if (want === "byte") {
       if (adds > 0)
         this.ins("mov", "b", "a");
@@ -3867,7 +4086,7 @@ class Codegen {
         if (d === "1")
           this.ins("add", "b");
       }
-      return true;
+      return;
     }
     if (adds > 0) {
       this.ins("mov", "d", "h");
@@ -3882,7 +4101,6 @@ class Codegen {
       this.ins("mov", "h", "l");
       this.ins("mvi", "l", "0");
     }
-    return true;
   }
   operandsByte(lhs, rhs) {
     const n = this.constText(rhs, "byte");
@@ -3897,10 +4115,10 @@ class Codegen {
       this.ins("lxi", "h", place.label);
       return "m";
     }
-    const el = this.element(rhs);
+    const el = this.locate(rhs);
     if (this.isLeaf(lhs) && !this.hasCall(rhs)) {
       if (el)
-        this.emitElementAddr(el);
+        this.emitAddr(el);
       else {
         this.evalExpr(rhs, "byte");
         this.ins("mov", "b", "a");
@@ -3912,7 +4130,7 @@ class Codegen {
     if (this.keepsBC(rhs)) {
       this.ins("mov", "b", "a");
       if (el)
-        this.emitElementAddr(el);
+        this.emitAddr(el);
       else {
         this.evalExpr(rhs, "byte");
         this.ins("mov", "c", "a");
@@ -4260,6 +4478,11 @@ var MIRRORED = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
 var BYTE_OPS = { "+": "add", "-": "sub", AND: "ana", OR: "ora", XOR: "xra" };
 var BYTE_HELPERS = { "*": "rt_mul8", "/": "rt_div8", MOD: "rt_mod8" };
 var WORD_HELPERS = { "*": "rt_mul16", "/": "rt_div16", MOD: "rt_mod16" };
+function mulPlan(n, want) {
+  const byHigh = want === "word" && (n & 255) === 0;
+  const digits = (byHigh ? n >> 8 : n).toString(2).slice(1);
+  return { digits, adds: digits.replaceAll("0", "").length, byHigh };
+}
 function offset(label, n) {
   const v = n & 65535;
   if (v === 0)
@@ -4284,7 +4507,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-27 18:55:57";
+var BUILD_TIME = "2026-12-27 19:08:11";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
