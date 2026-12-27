@@ -49,6 +49,8 @@ export type Resolution = {
     sigOf: Map<Proc, ProcSig>;
     // Direct calls made by each procedure; the key null is the main program.
     calls: Map<Proc | null, Map<Proc, Pos>>;
+    // Procedures whose address is taken; they may be called from anywhere.
+    addressTaken: Set<Proc>;
 };
 
 export class SemaError extends Error {
@@ -65,6 +67,7 @@ export function analyze(program: Program): Resolution {
         typeOf: new Map(),
         sigOf: new Map(),
         calls: new Map(),
+        addressTaken: new Set(),
     };
     const a = new Analyzer(res);
     a.program(program);
@@ -428,6 +431,7 @@ class Analyzer {
                 if (sym.kind !== "var" && sym.kind !== "param" && sym.kind !== "proc") {
                     throw new SemaError(`cannot take address of '${e.name}'`, e.pos);
                 }
+                if (sym.kind === "proc") this.res.addressTaken.add(sym.proc);
                 return { kind: "address" };
             }
             case "un":

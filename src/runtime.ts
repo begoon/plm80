@@ -31,24 +31,33 @@ rt_mul8_skip:
     jnz  rt_mul8_loop
     ret`,
 
-    // A = A / B   -- unsigned, repeated subtraction.
-    // B = 0 hangs forever (consistent with Intel PL/M: divide-by-zero is UB).
+    // A = A / B, E = A MOD B   -- shift-and-subtract, 8 iterations.
+    // Dividing by zero is undefined in PL/M; here it terminates.
     rt_div8: `rt_div8:
-    mvi  c, 0
+    mov  c, a
+    lxi  d, 0800h
 rt_div8_loop:
+    mov  a, c
+    add  a
+    mov  c, a
+    mov  a, e
+    ral
+    jc   rt_div8_sub
+    cmp  b
+    jc   rt_div8_next
+rt_div8_sub:
     sub  b
-    jc   rt_div8_done
     inr  c
-    jmp  rt_div8_loop
-rt_div8_done:
+rt_div8_next:
+    mov  e, a
+    dcr  d
+    jnz  rt_div8_loop
     mov  a, c
     ret`,
 
-    // A = A MOD B   -- unsigned, repeated subtraction.
     rt_mod8: `rt_mod8:
-    sub  b
-    jnc  rt_mod8
-    add  b
+    call rt_div8
+    mov  a, e
     ret`,
 
     // HL = (HL * DE) & 0xFFFF   -- shift-and-add, 16 iterations, MSB-first on the multiplier in BC.
@@ -75,33 +84,54 @@ rt_mul16_skip:
     jnz  rt_mul16_loop
     ret`,
 
-    // HL = HL / DE   -- unsigned, repeated subtraction (BC counts quotient).
+    // HL = HL / DE, DE = HL MOD DE   -- shift-and-subtract, 16 iterations.
+    // BC = divisor, DE = dividend turning into the quotient, HL = remainder.
     rt_div16: `rt_div16:
-    lxi  b, 0
+    mov  b, d
+    mov  c, e
+    xchg
+    lxi  h, 0
+    mvi  a, 16
 rt_div16_loop:
+    push psw
+    xchg
+    dad  h
+    xchg
     mov  a, l
-    sub  e
+    ral
     mov  l, a
     mov  a, h
-    sbb  d
+    ral
     mov  h, a
-    jc   rt_div16_done
-    inx  b
-    jmp  rt_div16_loop
-rt_div16_done:
-    mov  h, b
-    mov  l, c
+    jc   rt_div16_sub
+    mov  a, l
+    sub  c
+    mov  a, h
+    sbb  b
+    jc   rt_div16_next
+rt_div16_sub:
+    mov  a, l
+    sub  c
+    mov  l, a
+    mov  a, h
+    sbb  b
+    mov  h, a
+    inr  e
+rt_div16_next:
+    pop  psw
+    dcr  a
+    jnz  rt_div16_loop
+    xchg
     ret`,
 
-    // HL = HL MOD DE   -- unsigned, repeated subtraction.
     rt_mod16: `rt_mod16:
-    mov  a, l
-    sub  e
-    mov  l, a
-    mov  a, h
-    sbb  d
-    mov  h, a
-    jnc  rt_mod16
-    dad  d
+    call rt_div16
+    xchg
     ret`,
+};
+
+// Helpers that call other helpers.
+export const RUNTIME_NEEDS: Record<string, string[]> = {
+    rt_mod8: ["rt_div8"],
+    rt_mod16: ["rt_div16"],
 };

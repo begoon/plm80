@@ -69,6 +69,27 @@ describe("division helpers", () => {
     });
 });
 
+describe("shifts and rotates", () => {
+    const rot = (v: number, n: number, bits: number) => ((v << n) | (v >>> (bits - n))) & (2 ** bits - 1);
+    const model: Record<string, (v: number, n: number, bits: number) => number> = {
+        SHL: (v, n, bits) => (v << n) & (2 ** bits - 1),
+        SHR: (v, n) => v >>> n,
+        ROL: rot,
+        ROR: (v, n, bits) => rot(v, bits - n, bits),
+    };
+    for (const [name, f] of Object.entries(model)) {
+        test(`${name} by constant and variable counts`, () => {
+            for (let n = 0; n < 16; n++) {
+                const w = runPlm(VARS + `W = 0A5C3H; X = ${n}; R = ${name}(W, ${n}); V = ${name}(W, X); Q = V = R;`);
+                expect([name, n, w.word(R), w.byte(Q)]).toEqual([name, n, f(0xa5c3, n, 16), 255]);
+                if (n > 7) continue;
+                const b = runPlm(VARS + `Y = 0B1H; X = ${n}; Q = ${name}(Y, ${n}); NEXT = ${name}(Y, X);`);
+                expect([name, n, b.byte(Q), b.byte(NEXT)]).toEqual([name, n, f(0xb1, n, 8), f(0xb1, n, 8)]);
+            }
+        });
+    }
+});
+
 describe("calls", () => {
     const AD = "AD: PROCEDURE(A, B) BYTE; DECLARE (A, B) BYTE; RETURN A * 10 + B; END AD;";
     test("nested call to the same procedure in the second argument", () => {

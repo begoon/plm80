@@ -37,7 +37,7 @@ test("assignment emits sta", () => {
 test("DO WHILE produces loop with conditional jump", () => {
     const out = compile("DECLARE I BYTE; I = 0; DO WHILE I < 10; I = I + 1; END;");
     expect(out).toMatch(/^L\d+_while:/m);
-    expect(out).toMatch(/jz\s+L\d+_endw/);
+    expect(out).toMatch(/cpi\s+0Ah\n\s+jc\s+L\d+_loop/);
     expect(out).toMatch(/jmp\s+L\d+_while/);
 });
 
@@ -46,7 +46,7 @@ test("IF/ELSE creates both branches", () => {
         DECLARE X BYTE;
         IF X = 0 THEN X = 1; ELSE X = 2;
     `);
-    expect(out).toMatch(/jz\s+L\d+_else/);
+    expect(out).toMatch(/jnz\s+L\d+_else/);
     expect(out).toMatch(/^L\d+_else:/m);
     expect(out).toMatch(/^L\d+_endif:/m);
 });
@@ -104,7 +104,7 @@ test("INITIAL packs values into db", () => {
 });
 
 test("byte '*' emits call rt_mul8 and includes the helper", () => {
-    const out = compile("DECLARE X BYTE; X = X * 2;");
+    const out = compile("DECLARE X BYTE; DECLARE Y BYTE; X = X * Y;");
     expect(out).toMatch(/call\s+rt_mul8/);
     expect(out).toMatch(/^rt_mul8:/m);
 });
@@ -163,7 +163,6 @@ test("DO I = a TO b emits init, head, body, step, loop", () => {
         END;
     `);
     expect(out).toMatch(/^L\d+_iter:/m);
-    expect(out).toMatch(/^L\d+_iterbody:/m);
     expect(out).toMatch(/^L\d+_iterend:/m);
     const sections = asm(out);
     expect(sections.length).toBe(1);
@@ -176,27 +175,24 @@ test("DO I = a TO b BY step honors the user's step", () => {
             I = I;
         END;
     `);
-    expect(out).toMatch(/mvi\s+a,\s+05h/);
+    expect(out).toMatch(/adi\s+05h/);
     const sections = asm(out);
     expect(sections.length).toBe(1);
 });
 
-test("LOW(word) extracts L via mov a, l", () => {
+test("LOW(word) reads the low byte in memory", () => {
     const out = compile("DECLARE W WORD; DECLARE B BYTE; B = LOW(W);");
-    expect(out).toMatch(/lhld\s+w/);
-    expect(out).toMatch(/mov\s+a,\s+l/);
+    expect(out).toMatch(/lda\s+w$/m);
 });
 
-test("HIGH(word) extracts H via mov a, h", () => {
+test("HIGH(word) reads the high byte in memory", () => {
     const out = compile("DECLARE W WORD; DECLARE B BYTE; B = HIGH(W);");
-    expect(out).toMatch(/lhld\s+w/);
-    expect(out).toMatch(/mov\s+a,\s+h/);
+    expect(out).toMatch(/lda\s+w\+1$/m);
 });
 
-test("SHR byte constant-count emits rar per bit", () => {
+test("SHR byte constant-count rotates and masks", () => {
     const out = compile("DECLARE X BYTE; X = SHR(X, 3);");
-    const rars = (out.match(/^\s+rar$/gm) ?? []).length;
-    expect(rars).toBe(3);
+    expect(out).toMatch(/rrc\n\s+rrc\n\s+rrc\n\s+ani\s+1Fh/);
 });
 
 test("SHL byte constant-count emits add a per bit", () => {
@@ -254,14 +250,14 @@ test("arithmetic program with * / MOD assembles via asm8", () => {
 
 test("'>' is lowered via operand swap to '<'", () => {
     const out = compile("DECLARE A BYTE; DECLARE B BYTE; DECLARE F BYTE; F = A > B;");
-    expect(out).toMatch(/jc\s+L\d+_ctrue/);
+    expect(out).toMatch(/lda\s+b\n\s+lxi\s+h,\s+a\n\s+cmp\s+m\n\s+sbb\s+a/);
     const sections = asm(out);
     expect(sections.length).toBe(1);
 });
 
 test("'<=' is lowered via operand swap to '>='", () => {
     const out = compile("DECLARE A BYTE; DECLARE B BYTE; DECLARE F BYTE; F = A <= B;");
-    expect(out).toMatch(/jnc\s+L\d+_ctrue/);
+    expect(out).toMatch(/lda\s+b\n\s+lxi\s+h,\s+a\n\s+cmp\s+m\n\s+sbb\s+a\n\s+cma/);
     const sections = asm(out);
     expect(sections.length).toBe(1);
 });
@@ -315,8 +311,7 @@ test("REGS(C) loads byte arg into C before call", () => {
         END PUTC;
         CALL PUTC(65);
     `);
-    expect(out).toMatch(/mvi\s+a,\s+41h/);
-    expect(out).toMatch(/mov\s+c,\s+a/);
+    expect(out).toMatch(/mvi\s+c,\s+41h/);
     expect(out).toMatch(/call\s+putc/);
     expect(out).not.toMatch(/sta\s+putc_ch/);
     expect(out).not.toMatch(/^putc_ch:/m);
@@ -334,7 +329,7 @@ test("REGS(HL) loads address arg into HL", () => {
     expect(out).toMatch(/call\s+puts/);
 });
 
-test("REGS(DE) swaps HL to DE via xchg", () => {
+test("REGS(DE) loads an address constant straight into DE", () => {
     const out = compile(`
         FOO: PROCEDURE (P) REGS(DE) AT (0F000H);
             DECLARE P ADDRESS;
@@ -342,8 +337,7 @@ test("REGS(DE) swaps HL to DE via xchg", () => {
         DECLARE BUF BYTE(4);
         CALL FOO(.BUF);
     `);
-    expect(out).toMatch(/lxi\s+h,\s+buf/);
-    expect(out).toMatch(/^\s+xchg$/m);
+    expect(out).toMatch(/lxi\s+d,\s+buf/);
 });
 
 test("REGS with wrong register width is rejected", () => {
@@ -435,4 +429,19 @@ test("sum.plm with procedure + array assembles via asm8", () => {
     const sections = asm(asmSrc);
     expect(sections.length).toBe(1);
     expect(sections[0]!.data.length).toBeGreaterThan(0);
+});
+
+test("unused procedures are dropped, transitively", () => {
+    const out = compile(`
+        LEAF: PROCEDURE; END LEAF;
+        USED: PROCEDURE; END USED;
+        DEAD: PROCEDURE; DECLARE X BYTE; X = 1; CALL LEAF; END DEAD;
+        HOOK: PROCEDURE; END HOOK;
+        DECLARE P ADDRESS;
+        P = .HOOK;
+        CALL USED;
+    `);
+    expect(out).toMatch(/^used:/m);
+    expect(out).toMatch(/^hook:/m);
+    expect(out).not.toMatch(/dead|leaf/);
 });

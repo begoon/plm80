@@ -1,11 +1,12 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, BinOp, Decl, Expr, LValue, ParamReg, Proc, Program, Stmt,
+    AssignStmt, BinOp, CaseStmt, Decl, Expr, IfStmt, Item, IterStmt, LValue, ParamReg, Proc,
+    Program, Stmt, WhileStmt,
 } from "./ast.ts";
 import { format, op, parseAsm, type Line } from "./asm.ts";
 import { Labels } from "./labels.ts";
-import { canReach, type Resolution, type Sym } from "./sema.ts";
-import { RUNTIME } from "./runtime.ts";
+import { canReach, type Resolution } from "./sema.ts";
+import { RUNTIME, RUNTIME_NEEDS } from "./runtime.ts";
 
 export type CodegenOptions = {
     origin?: number;
@@ -50,7 +51,7 @@ class Codegen {
 
         for (const item of this.program.items) {
             if (item.kind === "decl") this.topDecls.push(item);
-            else if (item.kind === "proc") this.procs.push(item);
+            else if (item.kind === "proc") { if (this.isUsed(item)) this.procs.push(item); }
             else this.emitStmt(item);
         }
         this.ins("hlt");
@@ -62,6 +63,7 @@ class Codegen {
         }
 
         for (const name of this.usedRuntime) {
+            for (const dep of RUNTIME_NEEDS[name] ?? []) this.usedRuntime.add(dep);
             this.blank();
             const body = RUNTIME[name];
             if (!body) throw new Error(`internal: unknown runtime helper '${name}'`);
@@ -72,6 +74,15 @@ class Codegen {
         this.emitData();
         this.ins("end");
         return format(this.out);
+    }
+
+    // A procedure nothing calls takes no space.  A file without a main program
+    // is a library to be read or linked by hand, so it is kept whole.
+    private isUsed(proc: Proc): boolean {
+        if (proc.at !== undefined || this.res.addressTaken.has(proc)) return true;
+        if (!this.program.items.some((it) => it.kind !== "decl" && it.kind !== "proc")) return true;
+        const roots = [...this.res.calls.get(null)?.keys() ?? [], ...this.res.addressTaken];
+        return roots.some((r) => canReach(this.res, r, proc));
     }
 
     private emitAbsoluteEqus(): void {
@@ -184,90 +195,130 @@ class Codegen {
             case "label": this.label(this.userLabel(s.name, s.pos)); return;
             case "assign": this.emitAssign(s); return;
             case "if": this.emitIf(s); return;
-            case "do": for (const it of s.body) {
-                if (it.kind === "decl" || it.kind === "proc") continue;
-                this.emitStmt(it);
-            } return;
+            case "do": this.emitBody(s.body); return;
             case "while": this.emitWhile(s); return;
             case "iter": this.emitIter(s); return;
             case "case": this.emitCase(s); return;
             case "call": this.emitCall(s.name, s.args, s.pos); return;
             case "return":
-                if (s.value) this.evalExpr(s.value, this.procReturnType());
+                if (s.value) this.evalValue(s.value, this.procReturnType());
                 this.ins("ret");
                 return;
             case "goto": this.ins("jmp", this.userLabel(s.label, s.pos)); return;
         }
     }
 
-    private emitAssign(s: AssignStmt): void {
-        const types = s.targets.map((t) => this.assignTargetType(t));
-        const width = types.includes("word") ? "word" : "byte";
-        this.evalExpr(s.value, width);
-        for (let i = 0; i < s.targets.length; i++) {
-            const last = i === s.targets.length - 1;
-            if (!last) this.ins("push", width === "word" ? "h" : "psw");
-            if (width === "word" && types[i] === "byte") this.wordToByte();
-            this.storeToLValue(s.targets[i]!, types[i]!);
-            if (!last) this.ins("pop", width === "word" ? "h" : "psw");
+    private emitBody(items: Item[]): void {
+        for (const it of items) {
+            if (it.kind !== "decl" && it.kind !== "proc") this.emitStmt(it);
         }
     }
 
-    private assignTargetType(t: LValue): "byte" | "word" {
+    private emitAssign(s: AssignStmt): void {
+        if (s.targets.length === 1) {
+            this.emitSingleAssign(s.targets[0]!, s.value);
+            return;
+        }
+        const types = s.targets.map((t) => this.targetWidth(t));
+        const width: Width = types.includes("word") ? "word" : "byte";
+        this.evalValue(s.value, width);
+        s.targets.forEach((t, i) => {
+            const place = this.place(t);
+            // Direct stores leave the value (A or HL) intact, indexed ones do not.
+            const keep = !place && i < s.targets.length - 1;
+            if (keep) this.ins("push", width === "word" ? "h" : "psw");
+            if (width === "word" && types[i] === "byte") this.wordToByte();
+            if (place) this.ins(types[i] === "byte" ? "sta" : "shld", place.label);
+            else this.storeIndexed(t, types[i]!);
+            if (keep) this.ins("pop", width === "word" ? "h" : "psw");
+        });
+    }
+
+    private emitSingleAssign(t: LValue, value: Expr): void {
+        const width = this.targetWidth(t);
+        const place = this.place(t);
+        const step = width === "byte" ? this.smallStep(t, value) : 0;
+        if (step !== 0) {
+            if (place) this.ins("lxi", "h", place.label);
+            else this.emitElementAddr(this.element(t)!);
+            for (let i = 0; i < Math.abs(step); i++) this.ins(step > 0 ? "inr" : "dcr", "m");
+            return;
+        }
+        if (place) {
+            this.evalValue(value, width);
+            this.ins(width === "byte" ? "sta" : "shld", place.label);
+            return;
+        }
+        const el = this.element(t)!;
+        const c = this.fold(value, width);
+        const from = this.place(value);
+        if (c !== null) {
+            this.checkLiteral(value, width);
+            this.emitElementAddr(el);
+            this.ins("mvi", "m", hex8(c));
+            if (width === "word") {
+                this.ins("inx", "h");
+                this.ins("mvi", "m", hex8(c >> 8));
+            }
+        } else if (width === "byte" && from && !this.hasCall(el.index)) {
+            this.emitElementAddr(el);
+            this.ins("lda", from.label);
+            this.ins("mov", "m", "a");
+        } else {
+            this.evalValue(value, width);
+            this.storeIndexed(t, width);
+        }
+    }
+
+    // T = T + n for |n| <= 2: the signed step, otherwise 0.
+    private smallStep(t: LValue, value: Expr): number {
+        if (value.kind !== "bin" || (value.op !== "+" && value.op !== "-")) return 0;
+        let n = this.fold(value.rhs, "byte"), other = value.lhs;
+        if (n === null && value.op === "+") { n = this.fold(value.lhs, "byte"); other = value.rhs; }
+        if (n === null || !this.sameElement(t, other)) return 0;
+        if (n > 0xfd) n -= 0x100;
+        if (Math.abs(n) > 2) return 0;
+        return value.op === "+" ? n : -n;
+    }
+
+    private targetWidth(t: LValue): Width {
         const sym = this.res.symOf.get(t);
         if (!sym || (sym.kind !== "var" && sym.kind !== "param")) {
             throw new CodegenError(`cannot resolve assignment target '${t.name}'`, t.pos);
         }
-        const decl = sym.decl;
-        const type = t.kind === "index"
-            ? (decl.type.kind === "array" ? decl.type.element : decl.type.kind)
-            : decl.type.kind;
-        if (type === "byte") return "byte";
-        if (type === "word" || type === "address") return "word";
-        throw new CodegenError(`unsupported assignment target type '${type}'`, t.pos);
+        const type = sym.decl.type;
+        return (type.kind === "array" ? type.element : type.kind) === "byte" ? "byte" : "word";
     }
 
-    private storeToLValue(t: LValue, vType: "byte" | "word"): void {
-        const sym = this.res.symOf.get(t)!;
-        const label = this.labels.ofSym(sym);
-        if (t.kind === "ref") {
-            if (vType === "byte") this.ins("sta", label);
-            else this.ins("shld", label);
+    // Store A or HL into an array element whose index needs computing.
+    private storeIndexed(t: LValue, width: Width): void {
+        const el = this.element(t)!;
+        const inBC = this.keepsBC(el.index);
+        if (width === "byte") {
+            if (inBC) this.ins("mov", "b", "a");
+            else this.ins("push", "psw");
+            this.emitElementAddr(el);
+            if (!inBC) this.ins("pop", "psw");
+            this.ins("mov", "m", inBC ? "b" : "a");
             return;
         }
-        // indexed store
-        if (vType === "byte") {
-            this.ins("push", "psw");
-            this.computeAddr(sym, t.index, 1);
-            this.ins("pop", "psw");
-            this.ins("mov", "m", "a");
-        } else {
-            this.ins("push", "h");
-            this.computeAddr(sym, t.index, 2);
-            this.ins("pop", "d");
-            this.ins("mov", "m", "e");
-            this.ins("inx", "h");
-            this.ins("mov", "m", "d");
-        }
+        if (inBC) { this.ins("mov", "b", "h"); this.ins("mov", "c", "l"); }
+        else this.ins("push", "h");
+        this.emitElementAddr(el);
+        if (!inBC) this.ins("pop", "d");
+        this.ins("mov", "m", inBC ? "c" : "e");
+        this.ins("inx", "h");
+        this.ins("mov", "m", inBC ? "b" : "d");
     }
 
-    private computeAddr(sym: Sym, index: Expr, unit: number): void {
-        if (sym.kind !== "var" && sym.kind !== "param") {
-            throw new CodegenError(`'${symName(sym)}' not indexable at runtime`, index.pos);
+    private emitIf(s: IfStmt): void {
+        if (!s.else && s.then.kind === "goto") {
+            this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
+            return;
         }
-        if (sym.decl.type.kind !== "array") throw new Error("internal: not an array");
-        this.evalExpr(index, "word");
-        if (unit === 2) this.ins("dad", "h");
-        this.ins("lxi", "d", this.labels.ofSym(sym));
-        this.ins("dad", "d");
-    }
-
-    private emitIf(s: import("./ast.ts").IfStmt): void {
-        const elseLabel = this.fresh("else");
+        const elseLabel = s.else ? this.fresh("else") : "";
         const endLabel = this.fresh("endif");
-        this.evalExpr(s.cond, "byte");
-        this.ins("ora", "a");
-        this.ins("jz", s.else ? elseLabel : endLabel);
+        this.condJump(s.cond, s.else ? elseLabel : endLabel, false);
         this.emitStmt(s.then);
         if (s.else) {
             this.ins("jmp", endLabel);
@@ -277,108 +328,135 @@ class Codegen {
         this.label(endLabel);
     }
 
-    private emitIter(s: import("./ast.ts").IterStmt): void {
-        const varSym = this.currentScope().lookup(s.var);
-        if (!varSym || (varSym.kind !== "var" && varSym.kind !== "param")) {
+    // The test sits at the bottom, so each iteration takes a single jump.
+    private emitWhile(s: WhileStmt): void {
+        const body = this.fresh("loop");
+        const test = this.fresh("while");
+        const always = this.fold(s.cond, "byte");
+        if (always === 0) return;
+        if (always === null) this.ins("jmp", test);
+        this.label(body);
+        this.emitBody(s.body);
+        this.label(test);
+        this.condJump(s.cond, body, true);
+    }
+
+    private emitIter(s: IterStmt): void {
+        const sym = this.currentScope().lookup(s.var);
+        if (!sym || (sym.kind !== "var" && sym.kind !== "param")) {
             throw new CodegenError(`loop variable '${s.var}' not assignable`, s.pos);
         }
-        if (varSym.decl.type.kind === "array") {
+        if (sym.decl.type.kind === "array") {
             throw new CodegenError(`loop variable '${s.var}' must be scalar`, s.pos);
         }
-        const width: "byte" | "word" = varSym.decl.type.kind === "byte" ? "byte" : "word";
-        const label = this.labels.ofSym(varSym);
+        const width: Width = sym.decl.type.kind === "byte" ? "byte" : "word";
+        const max = width === "byte" ? 0xff : 0xffff;
+        const label = this.labels.ofSym(sym);
+        const from = this.fold(s.from, width);
+        const to = this.fold(s.to, width);
+        const step = s.step ? this.fold(s.step, width) : 1;
+        this.checkLiteral(s.from, width);
+        this.checkLiteral(s.to, width);
+        if (s.step) this.checkLiteral(s.step, width);
 
-        this.evalExpr(s.from, width);
-        if (width === "byte") this.ins("sta", label);
-        else this.ins("shld", label);
-
-        const head = this.fresh("iter");
-        const body = this.fresh("iterbody");
+        const body = this.fresh("iter");
+        const test = this.fresh("itertest");
         const end = this.fresh("iterend");
 
-        this.label(head);
-        this.evalExpr(s.to, width);
-        if (width === "byte") {
-            this.ins("mov", "b", "a");
-            this.ins("lda", label);
-            this.ins("cmp", "b");
-            this.ins("jc", body);
-            this.ins("jz", body);
-            this.ins("jmp", end);
-        } else {
-            this.ins("xchg");
-            this.ins("lhld", label);
-            this.ins("mov", "a", "l");
-            this.ins("sub", "e");
-            this.ins("mov", "c", "a");
-            this.ins("mov", "a", "h");
-            this.ins("sbb", "d");
-            this.ins("jc", body);
-            this.ins("ora", "c");
-            this.ins("jz", body);
-            this.ins("jmp", end);
-        }
+        this.evalExpr(s.from, width);
+        this.ins(width === "byte" ? "sta" : "shld", label);
+        if (from === null || to === null || from > to) this.ins("jmp", test);
         this.label(body);
-        for (const it of s.body) {
-            if (it.kind === "decl" || it.kind === "proc") continue;
-            this.emitStmt(it);
-        }
-        if (s.step) this.evalExpr(s.step, width);
-        else if (width === "byte") this.ins("mvi", "a", "01h");
-        else this.ins("lxi", "h", "0001h");
+        this.emitBody(s.body);
+
+        // A counter that wraps around ends the loop.
         if (width === "byte") {
-            this.ins("mov", "b", "a");
-            this.ins("lda", label);
-            this.ins("add", "b");
-            this.ins("sta", label);
+            if (step === 1) {
+                this.ins("lxi", "h", label);
+                this.ins("inr", "m");
+                this.ins("jz", end);
+            } else {
+                if (step !== null) {
+                    this.ins("lda", label);
+                    this.ins("adi", hex8(step));
+                } else {
+                    this.evalExpr(s.step!, width);
+                    this.ins("lxi", "h", label);
+                    this.ins("add", "m");
+                }
+                this.ins("sta", label);
+                this.ins("jc", end);
+            }
+        } else if (step === 1) {
+            this.ins("lhld", label);
+            this.ins("inx", "h");
+            this.ins("shld", label);
+            this.ins("mov", "a", "h");
+            this.ins("ora", "l");
+            this.ins("jz", end);
         } else {
+            this.evalExpr(s.step!, width);
             this.ins("xchg");
             this.ins("lhld", label);
             this.ins("dad", "d");
             this.ins("shld", label);
+            this.ins("jc", end);
         }
-        this.ins("jnc", head);         // a counter that wraps ends the loop
+
+        this.label(test);
+        if (to === max) this.ins("jmp", body);
+        else if (width === "byte") {
+            if (to !== null) {
+                this.ins("lda", label);
+                this.ins("cpi", hex8(to + 1));
+                this.ins("jc", body);
+            } else {
+                this.evalExpr(s.to, width);
+                this.ins("lxi", "h", label);
+                this.ins("cmp", "m");
+                this.ins("jnc", body);
+            }
+        } else if (to !== null) {
+            this.ins("lhld", label);
+            this.subtractForFlags(to + 1);
+            this.ins("jc", body);
+        } else {
+            this.evalExpr(s.to, width);
+            this.ins("xchg");
+            this.ins("lhld", label);
+            this.ins("mov", "a", "e");
+            this.ins("sub", "l");
+            this.ins("mov", "a", "d");
+            this.ins("sbb", "h");
+            this.ins("jnc", body);
+        }
         this.label(end);
     }
 
-    private emitCase(s: import("./ast.ts").CaseStmt): void {
+    private emitCase(s: CaseStmt): void {
         const end = this.fresh("caseend");
         const table = this.fresh("casetab");
         const labels = s.cases.map((_, i) => `${table}_${i}`);
-        // compute target via table[selector]
         this.evalExpr(s.selector, "word");
-        this.ins("dad", "h");           // HL *= 2
+        this.ins("dad", "h");
         this.ins("lxi", "d", table);
         this.ins("dad", "d");
         this.ins("mov", "a", "m");
         this.ins("inx", "h");
         this.ins("mov", "h", "m");
         this.ins("mov", "l", "a");
-        this.ins("pchl");             // jump to (HL)
-        for (let i = 0; i < s.cases.length; i++) {
+        this.ins("pchl");
+        s.cases.forEach((c, i) => {
             this.label(labels[i]!);
-            this.emitStmt(s.cases[i]!);
+            this.emitStmt(c);
             this.ins("jmp", end);
-        }
+        });
         this.label(table);
-        this.ins("dw", labels.join(", "));
+        if (labels.length > 0) this.ins("dw", ...labels);
         this.label(end);
     }
 
-    private emitWhile(s: import("./ast.ts").WhileStmt): void {
-        const head = this.fresh("while");
-        const end = this.fresh("endw");
-        this.label(head);
-        this.evalExpr(s.cond, "byte");
-        this.ins("ora", "a");
-        this.ins("jz", end);
-        for (const it of s.body) {
-            if (it.kind === "decl" || it.kind === "proc") continue;
-            this.emitStmt(it);
-        }
-        this.ins("jmp", head);
-        this.label(end);
-    }
+    // -------- calls --------
 
     private emitCall(name: string, args: Expr[], pos: Pos): void {
         const sym = this.res.global.lookup(name) ?? this.currentScope()?.lookup(name);
@@ -386,7 +464,7 @@ class Codegen {
             throw new CodegenError(`not a procedure: '${name}'`, pos);
         }
         const proc = sym.proc;
-        const widths = sym.sig.params.map((p) => p === "byte" ? "byte" as const : "word" as const);
+        const widths = sym.sig.params.map((p): Width => p === "byte" ? "byte" : "word");
         if (proc.regs) this.emitRegArgs(args, widths, proc.regs, pos);
         else this.emitSlotArgs(proc, args, widths);
         this.ins("call", this.labels.ofProc(proc));
@@ -394,20 +472,21 @@ class Codegen {
 
     // Arguments go to the callee's static slots.  When a later argument calls
     // back into the callee, the earlier values wait on the stack instead.
-    private emitSlotArgs(proc: Proc, args: Expr[], widths: ("byte" | "word")[]): void {
+    private emitSlotArgs(proc: Proc, args: Expr[], widths: Width[]): void {
         const scope = this.res.scopeOf.get(proc)!;
         const store = (i: number): void => {
             const slot = this.labels.ofSym(scope.lookupLocal(proc.params[i]!)!);
             this.ins(widths[i] === "byte" ? "sta" : "shld", slot);
         };
         const waiting: number[] = [];
-        for (let i = 0; i < args.length; i++) {
-            this.evalExpr(args[i]!, widths[i]!);
-            if (args.slice(i + 1).some((a) => this.mayCall(a, proc))) {
+        args.forEach((arg, i) => {
+            this.evalValue(arg, widths[i]!);
+            const reenters = args.slice(i + 1).some((a) => this.hasCall(a, proc));
+            if (reenters) {
                 this.ins("push", widths[i] === "byte" ? "psw" : "h");
                 waiting.push(i);
             } else store(i);
-        }
+        });
         for (const i of waiting.reverse()) {
             this.ins("pop", widths[i] === "byte" ? "psw" : "h");
             store(i);
@@ -417,12 +496,16 @@ class Codegen {
     // Evaluating an argument may use every register, so all but the last
     // computed value wait on the stack; constants are loaded at the very end.
     // Bytes are popped through A, so the argument for A is popped last.
-    private emitRegArgs(args: Expr[], widths: ("byte" | "word")[], regs: ParamReg[], pos: Pos): void {
-        const all = args.map((e, i) => ({ e, width: widths[i]!, reg: regs[i]! }));
-        const isConst = (e: Expr): boolean => e.kind === "num" || e.kind === "addrOf";
-        const single = all.length === 1;
-        const computed = all.filter((a) => single || !isConst(a.e));
-        const constant = all.filter((a) => !single && isConst(a.e));
+    private emitRegArgs(args: Expr[], widths: Width[], regs: ParamReg[], pos: Pos): void {
+        const computed: { e: Expr; width: Width; reg: ParamReg }[] = [];
+        const constant: { text: string; width: Width; reg: ParamReg }[] = [];
+        args.forEach((e, i) => {
+            const width = widths[i]!, reg = regs[i]!;
+            this.checkLiteral(e, width);
+            const text = this.constText(e, width);
+            if (text !== null) constant.push({ text, width, reg });
+            else computed.push({ e, width, reg });
+        });
         computed.sort((a, b) => Number(b.reg === "A") - Number(a.reg === "A"));
         computed.forEach((a, i) => {
             this.evalExpr(a.e, a.width);
@@ -435,63 +518,18 @@ class Codegen {
                 this.moveToReg("byte", a.reg, pos);
             } else this.ins("pop", a.reg[0]!.toLowerCase());
         }
-        for (const a of constant) this.loadConst(a.e, a.width, a.reg);
-    }
-
-    private loadConst(e: Expr, width: "byte" | "word", reg: ParamReg): void {
-        const r = reg[0]!.toLowerCase();
-        if (e.kind === "addrOf") {
-            const label = this.labels.ofSym(this.res.symOf.get(e)!);
-            if (width === "byte") this.ins("mvi", r, `low(${label})`);
-            else this.ins("lxi", r, label);
-        } else if (e.kind === "num") {
-            if (width === "byte" && e.value > 0xff) {
-                throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
-            }
-            if (width === "byte") this.ins("mvi", r, hex8(e.value));
-            else this.ins("lxi", r, hex16(e.value));
+        for (const a of constant) {
+            this.ins(a.width === "byte" ? "mvi" : "lxi", a.reg[0]!.toLowerCase(), a.text);
         }
     }
 
-    // Could evaluating `e` run `target`?
-    private mayCall(e: Expr, target: Proc): boolean {
-        switch (e.kind) {
-            case "num": case "str": case "addrOf": return false;
-            case "ref": case "call": {
-                const sym = this.res.symOf.get(e);
-                if (sym?.kind === "proc" && canReach(this.res, sym.proc, target)) return true;
-                return e.kind === "call" && e.args.some((a) => this.mayCall(a, target));
-            }
-            case "index": return this.mayCall(e.index, target);
-            case "un": return this.mayCall(e.arg, target);
-            case "bin": return this.mayCall(e.lhs, target) || this.mayCall(e.rhs, target);
-            case "builtin": return e.args.some((a) => this.mayCall(a, target));
-        }
-    }
-
-    private moveToReg(width: "byte" | "word", reg: string, pos: Pos): void {
+    private moveToReg(width: Width, reg: ParamReg, pos: Pos): void {
         if (width === "byte") {
-            switch (reg) {
-                case "A": return;
-                case "B": this.ins("mov", "b", "a"); return;
-                case "C": this.ins("mov", "c", "a"); return;
-                case "D": this.ins("mov", "d", "a"); return;
-                case "E": this.ins("mov", "e", "a"); return;
-                case "H": this.ins("mov", "h", "a"); return;
-                case "L": this.ins("mov", "l", "a"); return;
-                default: throw new CodegenError(`internal: bad byte reg '${reg}'`, pos);
-            }
-        } else {
-            switch (reg) {
-                case "HL": return;
-                case "DE": this.ins("xchg"); return;
-                case "BC":
-                    this.ins("mov", "b", "h");
-                    this.ins("mov", "c", "l");
-                    return;
-                default: throw new CodegenError(`internal: bad word reg '${reg}'`, pos);
-            }
-        }
+            if (reg.length !== 1) throw new CodegenError(`internal: bad byte reg '${reg}'`, pos);
+            if (reg !== "A") this.ins("mov", reg.toLowerCase(), "a");
+        } else if (reg === "DE") this.ins("xchg");
+        else if (reg === "BC") { this.ins("mov", "b", "h"); this.ins("mov", "c", "l"); }
+        else if (reg !== "HL") throw new CodegenError(`internal: bad word reg '${reg}'`, pos);
     }
 
     private userLabel(name: string, pos: Pos): string {
@@ -505,193 +543,480 @@ class Codegen {
         return this.res.scopeOf.get(this.currentProc) ?? this.res.global;
     }
 
-    private procReturnType(): "byte" | "word" {
+    private procReturnType(): Width {
         const rt = this.currentProc?.returnType;
-        if (rt === "word" || rt === "address") return "word";
-        return "byte";
+        return rt === "word" || rt === "address" ? "word" : "byte";
+    }
+
+    // -------- facts about expressions --------
+
+    // Natural width of an expression, from the types of its operands.
+    private widthOf(e: Expr): Width {
+        const k = this.res.typeOf.get(e)?.kind;
+        return k === "word" || k === "address" ? "word" : "byte";
+    }
+    private widest(a: Expr, b: Expr): Width {
+        return this.widthOf(a) === "word" || this.widthOf(b) === "word" ? "word" : "byte";
+    }
+
+    // Constant value of `e` when computed for a `want`-sized result, or null.
+    private fold(e: Expr, want: Width): number | null {
+        const cut = (v: number, w: Width = want): number => v & (w === "byte" ? 0xff : 0xffff);
+        switch (e.kind) {
+            case "num": return cut(e.value);
+            case "un": {
+                const v = this.fold(e.arg, this.widthOf(e.arg) === "word" ? "word" : want);
+                if (v === null) return null;
+                return cut(e.op === "-" ? -v : e.op === "NOT" ? ~v : v);
+            }
+            case "bin": {
+                const isRel = RELATIONAL.has(e.op);
+                const at: Width = this.widest(e.lhs, e.rhs) === "word" ? "word" : isRel ? "byte" : want;
+                const a = this.fold(e.lhs, at);
+                if (a === null) return null;
+                const b = this.fold(e.rhs, at);
+                if (b === null) return null;
+                switch (e.op) {
+                    case "+": return cut(a + b);
+                    case "-": return cut(a - b);
+                    case "*": return cut(Math.imul(a, b));
+                    case "/": return b === 0 ? null : cut(Math.floor(a / b));
+                    case "MOD": return b === 0 ? null : cut(a % b);
+                    case "AND": return cut(a & b);
+                    case "OR": return cut(a | b);
+                    case "XOR": return cut(a ^ b);
+                    case "=": return a === b ? 0xff : 0;
+                    case "<>": return a !== b ? 0xff : 0;
+                    case "<": return a < b ? 0xff : 0;
+                    case ">": return a > b ? 0xff : 0;
+                    case "<=": return a <= b ? 0xff : 0;
+                    case ">=": return a >= b ? 0xff : 0;
+                }
+                return null;
+            }
+            case "builtin": {
+                const at = this.widthOf(e.args[0]!);
+                const v = this.fold(e.args[0]!, at);
+                if (v === null) return null;
+                if (e.name === "LOW") return v & 0xff;
+                if (e.name === "HIGH") return v >> 8;
+                const n = this.fold(e.args[1]!, "byte"), bits = at === "word" ? 16 : 8;
+                if (n === null || n >= bits) return null;
+                switch (e.name) {
+                    case "SHL": return cut(cut(v << n, at));
+                    case "SHR": return cut(v >> n);
+                    case "ROL": return cut(cut((v << n) | (v >> (bits - n)), at));
+                    case "ROR": return cut(cut((v >> n) | (v << (bits - n)), at));
+                }
+                return null;
+            }
+            default: return null;
+        }
+    }
+
+    // Assembly text of a value known at assembly time, or null.
+    private constText(e: Expr, want: Width): string | null {
+        const c = this.fold(e, want);
+        if (c !== null) return want === "byte" ? hex8(c) : hex16(c);
+        if (e.kind !== "addrOf") return null;
+        const sym = this.res.symOf.get(e);
+        if (!sym) throw new CodegenError(`unresolved addrOf '${e.name}'`, e.pos);
+        const label = this.labels.ofSym(sym);
+        return want === "byte" ? `low(${label})` : label;
+    }
+
+    // The variable an expression or target names, if it is an array element.
+    private element(e: Expr | LValue): Element | null {
+        const index = e.kind === "index" ? e.index : e.kind === "call" ? e.args[0] : undefined;
+        if (!index) return null;
+        const sym = this.res.symOf.get(e);
+        if (!sym || (sym.kind !== "var" && sym.kind !== "param") || sym.decl.type.kind !== "array") return null;
+        return { decl: sym.decl, index, width: sym.decl.type.element === "byte" ? "byte" : "word" };
+    }
+
+    // Memory with a fixed address: a scalar, or an element with a constant index.
+    private place(e: Expr | LValue): Place | null {
+        if (e.kind === "ref") {
+            const sym = this.res.symOf.get(e);
+            if (!sym || (sym.kind !== "var" && sym.kind !== "param")) return null;
+            if (sym.decl.type.kind === "array") throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
+            return { label: this.labels.ofSym(sym), width: sym.decl.type.kind === "byte" ? "byte" : "word" };
+        }
+        const el = this.element(e);
+        const i = el && this.fold(el.index, "word");
+        if (!el || i === null) return null;
+        return { label: offset(this.labels.ofDecl(el.decl), i * (el.width === "byte" ? 1 : 2)), width: el.width };
+    }
+
+    // Could evaluating `e` call a procedure (or, if given, reach `target`)?
+    private hasCall(e: Expr, target?: Proc): boolean {
+        switch (e.kind) {
+            case "num": case "str": case "addrOf": return false;
+            case "ref": case "call": {
+                const sym = this.res.symOf.get(e);
+                if (sym?.kind === "proc" && (!target || canReach(this.res, sym.proc, target))) return true;
+                return e.kind === "call" && e.args.some((a) => this.hasCall(a, target));
+            }
+            case "index": return this.hasCall(e.index, target);
+            case "un": return this.hasCall(e.arg, target);
+            case "bin": return this.hasCall(e.lhs, target) || this.hasCall(e.rhs, target);
+            case "builtin": return e.args.some((a) => this.hasCall(a, target));
+        }
+    }
+
+    // A constant or a fixed place: loading it touches only A, or only HL and A.
+    private isLeaf(e: Expr): boolean {
+        return this.fold(e, "word") !== null || this.place(e) !== null;
+    }
+
+    // True if evaluating `e` is known to leave B and C alone.  Must agree with
+    // the paths taken by emitBinary.
+    private keepsBC(e: Expr): boolean {
+        if (this.isLeaf(e) || e.kind === "addrOf") return true;
+        const el = this.element(e);
+        if (el) return this.keepsBC(el.index);
+        if (e.kind === "un") return this.keepsBC(e.arg);
+        if (e.kind === "builtin") return (e.name === "LOW" || e.name === "HIGH") && this.keepsBC(e.args[0]!);
+        if (e.kind !== "bin" || !["+", "-", "AND", "OR", "XOR"].includes(e.op)) return false;
+        if (this.isLeaf(e.rhs)) return this.keepsBC(e.lhs);
+        return e.op !== "-" && this.isLeaf(e.lhs) && this.keepsBC(e.rhs);
+    }
+
+    // The low byte of + - * AND OR XOR depends only on the low bytes of the
+    // operands, so a byte result can skip the high half.  / and MOD cannot.
+    private lowByteSuffices(e: Expr): boolean {
+        if (e.kind === "un") return this.lowByteSuffices(e.arg);
+        if (e.kind !== "bin" || RELATIONAL.has(e.op)) return true;
+        return e.op !== "/" && e.op !== "MOD" && this.lowByteSuffices(e.lhs) && this.lowByteSuffices(e.rhs);
+    }
+
+    private sameElement(t: LValue, e: Expr): boolean {
+        const a = this.place(t), b = this.place(e);
+        if (a || b) return a?.label === b?.label;
+        const x = this.element(t), y = this.element(e);
+        return x !== null && y !== null && x.decl === y.decl && !this.hasCall(x.index) && this.sameExpr(x.index, y.index);
+    }
+    private sameExpr(a: Expr, b: Expr): boolean {
+        if (a.kind === "num") return b.kind === "num" && a.value === b.value;
+        if (a.kind === "ref") return b.kind === "ref" && this.res.symOf.get(a) === this.res.symOf.get(b);
+        if (a.kind === "bin") {
+            return b.kind === "bin" && a.op === b.op && this.sameExpr(a.lhs, b.lhs) && this.sameExpr(a.rhs, b.rhs);
+        }
+        return false;
+    }
+
+    private checkLiteral(e: Expr, want: Width): void {
+        if (want === "byte" && e.kind === "num" && e.value > 0xff) {
+            throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
+        }
     }
 
     // -------- expressions --------
-    // Result kind: "byte" -> in A; "word" -> in HL.
-    private evalExpr(e: Expr, want: "byte" | "word"): void {
+    // Result: "byte" -> in A; "word" -> in HL.  Any register may be used.
+
+    // For values the program stores or passes: a too-large literal is an error.
+    private evalValue(e: Expr, want: Width): void {
+        this.checkLiteral(e, want);
+        this.evalExpr(e, want);
+    }
+
+    private evalExpr(e: Expr, want: Width): void {
+        const text = this.constText(e, want);
+        if (text !== null) {
+            if (want === "byte") this.ins("mvi", "a", text);
+            else this.ins("lxi", "h", text);
+            return;
+        }
+        const place = this.place(e);
+        if (place) {
+            if (want === "byte") this.ins("lda", place.label);
+            else if (place.width === "word") this.ins("lhld", place.label);
+            else { this.ins("lda", place.label); this.byteToWord(); }
+            return;
+        }
+        const el = this.element(e);
+        if (el) {
+            this.emitElementAddr(el);
+            if (want === "byte") this.ins("mov", "a", "m");
+            else if (el.width === "byte") {
+                this.ins("mov", "l", "m");
+                this.ins("mvi", "h", "0");
+            } else {
+                this.ins("mov", "e", "m");
+                this.ins("inx", "h");
+                this.ins("mov", "d", "m");
+                this.ins("xchg");
+            }
+            return;
+        }
         switch (e.kind) {
-            case "num":
-                if (want === "byte") {
-                    if (e.value < 0 || e.value > 0xff) throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
-                    this.ins("mvi", "a", hex8(e.value));
-                } else {
-                    this.ins("lxi", "h", hex16(e.value & 0xffff));
-                }
-                return;
-            case "ref": {
-                const sym = this.res.symOf.get(e);
-                if (!sym) throw new CodegenError(`unresolved ref '${e.name}'`, e.pos);
-                if (sym.kind === "proc") {
-                    this.emitCall(e.name, [], e.pos);
-                    if (want === "word" && sym.sig.return === "byte") this.byteToWord();
-                    if (want === "byte" && (sym.sig.return === "word" || sym.sig.return === "address")) this.wordToByte();
-                    return;
-                }
-                if (sym.kind !== "var" && sym.kind !== "param") {
-                    throw new CodegenError(`'${e.name}' not readable as value`, e.pos);
-                }
-                const t = sym.decl.type;
-                if (t.kind === "array") throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
-                const label = this.labels.ofSym(sym);
-                if (t.kind === "byte") {
-                    this.ins("lda", label);
-                    if (want === "word") this.byteToWord();
-                } else {
-                    this.ins("lhld", label);
-                    if (want === "byte") this.wordToByte();
-                }
-                return;
-            }
-            case "index": {
-                const sym = this.res.symOf.get(e);
-                if (!sym || (sym.kind !== "var" && sym.kind !== "param")) {
-                    throw new CodegenError(`cannot index '${e.name}'`, e.pos);
-                }
-                if (sym.decl.type.kind !== "array") throw new CodegenError(`'${e.name}' is not an array`, e.pos);
-                const unit = sym.decl.type.element === "byte" ? 1 : 2;
-                this.computeAddr(sym, e.index, unit);
-                if (unit === 1) {
-                    this.ins("mov", "a", "m");
-                    if (want === "word") this.byteToWord();
-                } else {
-                    this.ins("mov", "e", "m");
-                    this.ins("inx", "h");
-                    this.ins("mov", "d", "m");
-                    this.ins("xchg");
-                    if (want === "byte") this.wordToByte();
-                }
-                return;
-            }
+            case "ref":
             case "call": {
                 const sym = this.res.symOf.get(e);
-                if (!sym) throw new CodegenError(`unresolved '${e.name}'`, e.pos);
-                if (sym.kind === "var" || sym.kind === "param") {
-                    // array index masquerading as call
-                    if (sym.decl.type.kind !== "array") throw new CodegenError(`'${e.name}' is not indexable`, e.pos);
-                    const unit = sym.decl.type.element === "byte" ? 1 : 2;
-                    this.computeAddr(sym, e.args[0]!, unit);
-                    if (unit === 1) {
-                        this.ins("mov", "a", "m");
-                        if (want === "word") this.byteToWord();
-                    } else {
-                        this.ins("mov", "e", "m");
-                        this.ins("inx", "h");
-                        this.ins("mov", "d", "m");
-                        this.ins("xchg");
-                        if (want === "byte") this.wordToByte();
-                    }
-                    return;
-                }
-                if (sym.kind !== "proc") throw new CodegenError(`'${e.name}' is not callable`, e.pos);
-                this.emitCall(e.name, e.args, e.pos);
-                const ret = sym.sig.return;
-                if (want === "word" && ret === "byte") this.byteToWord();
-                if (want === "byte" && (ret === "word" || ret === "address")) this.wordToByte();
+                if (sym?.kind !== "proc") throw new CodegenError(`'${e.name}' has no value`, e.pos);
+                this.emitCall(e.name, e.kind === "call" ? e.args : [], e.pos);
+                this.convert(sym.sig.return === "byte" ? "byte" : "word", want);
                 return;
             }
-            case "addrOf": {
-                const sym = this.res.symOf.get(e);
-                if (!sym) throw new CodegenError(`unresolved addrOf '${e.name}'`, e.pos);
-                const label = this.labels.ofSym(sym);
-                this.ins("lxi", "h", label);
-                if (want === "byte") this.wordToByte();
-                return;
-            }
-            case "builtin": {
-                this.emitBuiltin(e, want);
-                return;
-            }
+            case "builtin": this.emitBuiltin(e, want); return;
             case "un":
-                this.evalExpr(e.arg, want);
-                if (e.op === "+") return;
-                if (e.op === "-") {
-                    if (want === "byte") { this.ins("cma"); this.ins("inr", "a"); }
-                    else {
-                        this.ins("mov", "a", "l"); this.ins("cma"); this.ins("mov", "l", "a");
-                        this.ins("mov", "a", "h"); this.ins("cma"); this.ins("mov", "h", "a");
-                        this.ins("inx", "h");
-                    }
-                    return;
-                }
-                if (e.op === "NOT") {
-                    if (want === "byte") this.ins("cma");
-                    else {
-                        this.ins("mov", "a", "l"); this.ins("cma"); this.ins("mov", "l", "a");
-                        this.ins("mov", "a", "h"); this.ins("cma"); this.ins("mov", "h", "a");
-                    }
-                    return;
-                }
-                return;
             case "bin":
-                this.emitBinary(e.op, e.lhs, e.rhs, want, e.pos);
+                if (e.kind === "bin" && RELATIONAL.has(e.op)) {
+                    this.emitRelValue(e);
+                    this.convert("byte", want);
+                } else if (want === "byte" && this.widthOf(e) === "word" && !this.lowByteSuffices(e)) {
+                    this.evalExpr(e, "word");
+                    this.wordToByte();
+                } else if (e.kind === "bin") this.emitBinary(e, want);
+                else this.emitUnary(e, want);
                 return;
-            case "str":
-                throw new CodegenError(`string expressions not supported in v0`, e.pos);
+            case "str": throw new CodegenError(`string expressions not supported in v0`, e.pos);
+            default: throw new CodegenError(`cannot evaluate '${e.kind}'`, e.pos);
         }
     }
 
-    private emitBinary(op: BinOp, lhs: Expr, rhs: Expr, want: "byte" | "word", pos: Pos): void {
-        const isRel = op === "=" || op === "<>" || op === "<" || op === ">" || op === "<=" || op === ">=";
-        const operandType: "byte" | "word" = isRel
-            ? this.widerOperandType(lhs, rhs)
-            : want;
+    // HL <- address of an array element.
+    private emitElementAddr(el: Element): void {
+        const unit = el.width === "byte" ? 1 : 2;
+        // Constant parts of the index move into the base address.
+        let index = el.index, extra = 0;
+        while (index.kind === "bin" && (index.op === "+" || index.op === "-")) {
+            const r = this.fold(index.rhs, "word");
+            if (r !== null) { extra += index.op === "+" ? r : -r; index = index.lhs; continue; }
+            const l = index.op === "+" ? this.fold(index.lhs, "word") : null;
+            if (l === null) break;
+            extra += l;
+            index = index.rhs;
+        }
+        const label = this.labels.ofDecl(el.decl);
+        const c = this.fold(index, "word");
+        if (c !== null) {
+            this.ins("lxi", "h", offset(label, (c + extra) * unit));
+            return;
+        }
+        this.evalExpr(index, "word");
+        if (unit === 2) this.ins("dad", "h");
+        const base = el.decl.at;
+        const distance = base === undefined ? null : (base + extra * unit) & 0xffff;
+        if (distance !== null && distance <= 3) {
+            for (let i = 0; i < distance; i++) this.ins("inx", "h");
+            return;
+        }
+        this.ins("lxi", "d", offset(label, extra * unit));
+        this.ins("dad", "d");
+    }
 
-        if (isRel) {
-            this.emitCompare(op, lhs, rhs, operandType, pos);
-            if (want === "word") this.byteToWord();
-            return;
-        }
-        if (want === "byte" && this.isWide(this.res.typeOf.get(lhs), this.res.typeOf.get(rhs)) &&
-            !(this.fitsByte(op, lhs, rhs))) {
-            this.emitBinary(op, lhs, rhs, "word", pos);
-            this.wordToByte();
-            return;
-        }
-        this.evalExpr(lhs, operandType);
-        if (operandType === "byte") this.ins("push", "psw");
-        else this.ins("push", "h");
-        this.evalExpr(rhs, operandType);
-        if (operandType === "byte") {
-            this.ins("mov", "b", "a");
-            this.ins("pop", "psw");
-            switch (op) {
-                case "+": this.ins("add", "b"); break;
-                case "-": this.ins("sub", "b"); break;
-                case "AND": this.ins("ana", "b"); break;
-                case "OR":  this.ins("ora", "b"); break;
-                case "XOR": this.ins("xra", "b"); break;
-                case "*":   this.callRuntime("rt_mul8"); break;
-                case "/":   this.callRuntime("rt_div8"); break;
-                case "MOD": this.callRuntime("rt_mod8"); break;
-                default: throw new CodegenError(`operator '${op}' not yet implemented for BYTE`, pos);
-            }
+    private emitUnary(e: Extract<Expr, { kind: "un" }>, want: Width): void {
+        this.evalExpr(e.arg, want);
+        if (e.op === "+") return;
+        if (want === "byte") {
+            this.ins("cma");
+            if (e.op === "-") this.ins("inr", "a");
+        } else if (e.op === "-") {
+            this.ins("xra", "a");
+            this.ins("sub", "l");
+            this.ins("mov", "l", "a");
+            this.ins("mvi", "a", "0");
+            this.ins("sbb", "h");
+            this.ins("mov", "h", "a");
         } else {
-            this.ins("xchg");         // HL(rhs) -> DE
-            this.ins("pop", "h");        // lhs -> HL
-            switch (op) {
-                case "+": this.ins("dad", "d"); break;
-                case "-":
-                    this.ins("mov", "a", "l");
-                    this.ins("sub", "e");
-                    this.ins("mov", "l", "a");
-                    this.ins("mov", "a", "h");
-                    this.ins("sbb", "d");
-                    this.ins("mov", "h", "a");
-                    break;
-                case "AND": this.emitWordBitwise("ana"); break;
-                case "OR":  this.emitWordBitwise("ora"); break;
-                case "XOR": this.emitWordBitwise("xra"); break;
-                case "*":   this.callRuntime("rt_mul16"); break;
-                case "/":   this.callRuntime("rt_div16"); break;
-                case "MOD": this.callRuntime("rt_mod16"); break;
-                default: throw new CodegenError(`operator '${op}' not yet implemented for WORD`, pos);
+            for (const r of ["l", "h"]) {
+                this.ins("mov", "a", r);
+                this.ins("cma");
+                this.ins("mov", r, "a");
             }
         }
+    }
+
+    private emitBinary(e: Extract<Expr, { kind: "bin" }>, want: Width): void {
+        const { op } = e;
+        let { lhs, rhs } = e;
+        const commutes = op !== "-" && op !== "/" && op !== "MOD";
+        if (commutes && this.isLeaf(lhs) && (this.fold(lhs, want) !== null || !this.isLeaf(rhs)) && !this.hasCall(rhs)) {
+            [lhs, rhs] = [rhs, lhs];
+        }
+        const n = this.fold(rhs, want);
+        if (n !== null && this.emitWithConst(op, lhs, n, want)) return;
+
+        if (want === "byte") {
+            const r = this.operandsByte(lhs, rhs);
+            const helper = BYTE_HELPERS[op];
+            if (helper) {
+                if (r !== "b") this.ins("mov", "b", r);
+                this.callRuntime(helper);
+            } else this.ins(BYTE_OPS[op]!, r);
+            return;
+        }
+        const [l, r] = this.operandsWord(lhs, rhs);
+        const helper = WORD_HELPERS[op];
+        if (helper) {
+            if (l === "de" && !commutes) this.ins("xchg");
+            this.callRuntime(helper);
+        } else if (op === "+") this.ins("dad", "d");
+        else {
+            const [lowOp, highOp] = op === "-" ? ["sub", "sbb"] : [BYTE_OPS[op]!, BYTE_OPS[op]!];
+            this.ins("mov", "a", l[1]!);
+            this.ins(lowOp!, r[1]!);
+            this.ins("mov", "l", "a");
+            this.ins("mov", "a", l[0]!);
+            this.ins(highOp!, r[0]!);
+            this.ins("mov", "h", "a");
+        }
+    }
+
+    // lhs <op> constant.  Returns false if there is no short form.
+    private emitWithConst(op: BinOp, lhs: Expr, n: number, want: Width): boolean {
+        const bits = want === "byte" ? 8 : 16;
+        const log2 = n > 0 && (n & (n - 1)) === 0 ? Math.log2(n) : -1;
+        switch (op) {
+            case "+":
+            case "-":
+                this.evalExpr(lhs, want);
+                this.addConst(op === "+" ? n : -n, want);
+                return true;
+            case "AND": case "OR": case "XOR":
+                this.evalExpr(lhs, want);
+                this.bitwiseConst(op, n, want);
+                return true;
+            case "*":
+                if (n === 0) return false;
+                return this.mulConst(lhs, n, want);
+            case "/":
+                if (log2 < 0) return false;
+                this.evalExpr(lhs, want);
+                this.shiftConst("SHR", log2, want === "word");
+                return true;
+            case "MOD":
+                if (log2 < 0 || log2 >= bits) return false;
+                this.evalExpr(lhs, want);
+                this.bitwiseConst("AND", n - 1, want);
+                return true;
+            default: return false;
+        }
+    }
+
+    private addConst(n: number, want: Width): void {
+        if (want === "byte") {
+            const v = n & 0xff;
+            if (v === 1) this.ins("inr", "a");
+            else if (v === 0xff) this.ins("dcr", "a");
+            else if (v !== 0) this.ins("adi", hex8(v));
+            return;
+        }
+        const v = n & 0xffff;
+        if (v <= 3) for (let i = 0; i < v; i++) this.ins("inx", "h");
+        else if (v >= 0xfffd) for (let i = v; i <= 0xffff; i++) this.ins("dcx", "h");
+        else {
+            this.ins("lxi", "d", hex16(v));
+            this.ins("dad", "d");
+        }
+    }
+
+    private bitwiseConst(op: "AND" | "OR" | "XOR", n: number, want: Width): void {
+        const imm = { AND: "ani", OR: "ori", XOR: "xri" }[op];
+        const neutral = op === "AND" ? 0xff : 0;
+        const apply = (v: number): void => {
+            if (op === "XOR" && v === 0xff) this.ins("cma");
+            else this.ins(imm, hex8(v));
+        };
+        if (want === "byte") {
+            if (n !== neutral) apply(n);
+            return;
+        }
+        for (const [r, v] of [["l", n & 0xff], ["h", n >> 8]] as const) {
+            if (v === neutral) continue;
+            if (op === "AND" && v === 0) { this.ins("mvi", r, "0"); continue; }
+            this.ins("mov", "a", r);
+            apply(v);
+            this.ins("mov", r, "a");
+        }
+    }
+
+    // Multiply by shifting and adding when that is no longer than a helper call.
+    private mulConst(lhs: Expr, n: number, want: Width): boolean {
+        const byHigh = want === "word" && (n & 0xff) === 0;
+        const digits = (byHigh ? n >> 8 : n).toString(2).slice(1);
+        const adds = digits.replaceAll("0", "").length;
+        if (digits.length + adds > (want === "byte" ? 8 : 10)) return false;
+        this.evalExpr(lhs, want);
+        if (want === "byte") {
+            if (adds > 0) this.ins("mov", "b", "a");
+            for (const d of digits) {
+                this.ins("add", "a");
+                if (d === "1") this.ins("add", "b");
+            }
+            return true;
+        }
+        if (adds > 0) { this.ins("mov", "d", "h"); this.ins("mov", "e", "l"); }
+        for (const d of digits) {
+            this.ins("dad", "h");
+            if (d === "1") this.ins("dad", "d");
+        }
+        if (byHigh) { this.ins("mov", "h", "l"); this.ins("mvi", "l", "0"); }
+        return true;
+    }
+
+    // A <- lhs; returns the register (or "m") holding rhs.
+    private operandsByte(lhs: Expr, rhs: Expr): string {
+        const n = this.constText(rhs, "byte");
+        if (n !== null) {
+            this.evalExpr(lhs, "byte");
+            this.ins("mvi", "b", n);
+            return "b";
+        }
+        const place = this.place(rhs);
+        if (place) {
+            this.evalExpr(lhs, "byte");
+            this.ins("lxi", "h", place.label);
+            return "m";
+        }
+        const el = this.element(rhs);
+        if (this.isLeaf(lhs) && !this.hasCall(rhs)) {
+            if (el) this.emitElementAddr(el);
+            else { this.evalExpr(rhs, "byte"); this.ins("mov", "b", "a"); }
+            this.evalExpr(lhs, "byte");
+            return el ? "m" : "b";
+        }
+        this.evalExpr(lhs, "byte");
+        if (this.keepsBC(rhs)) {
+            this.ins("mov", "b", "a");
+            if (el) this.emitElementAddr(el);
+            else { this.evalExpr(rhs, "byte"); this.ins("mov", "c", "a"); }
+            this.ins("mov", "a", "b");
+            return el ? "m" : "c";
+        }
+        this.ins("push", "psw");
+        this.evalExpr(rhs, "byte");
+        this.ins("mov", "b", "a");
+        this.ins("pop", "psw");
+        return "b";
+    }
+
+    // Loads both operands into HL and DE; returns the pairs of [lhs, rhs].
+    private operandsWord(lhs: Expr, rhs: Expr): ["hl", "de"] | ["de", "hl"] {
+        const n = this.constText(rhs, "word");
+        if (n !== null) {
+            this.evalExpr(lhs, "word");
+            this.ins("lxi", "d", n);
+            return ["hl", "de"];
+        }
+        if (this.place(rhs)) {
+            this.evalExpr(lhs, "word");
+            this.ins("xchg");
+            this.evalExpr(rhs, "word");
+            return ["de", "hl"];
+        }
+        if (this.isLeaf(lhs) && !this.hasCall(rhs)) {
+            this.evalExpr(rhs, "word");
+            this.ins("xchg");
+            this.evalExpr(lhs, "word");
+            return ["hl", "de"];
+        }
+        this.evalExpr(lhs, "word");
+        this.ins("push", "h");
+        this.evalExpr(rhs, "word");
+        this.ins("pop", "d");
+        return ["de", "hl"];
     }
 
     private callRuntime(name: string): void {
@@ -699,174 +1024,270 @@ class Codegen {
         this.ins("call", name);
     }
 
-    private emitBuiltin(e: Extract<Expr, { kind: "builtin" }>, want: "byte" | "word"): void {
-        if (e.name === "LOW" || e.name === "HIGH") {
-            const arg = e.args[0]!;
-            const argT = this.res.typeOf.get(arg);
-            const argWide = argT?.kind === "word" || argT?.kind === "address";
-            if (argWide) {
-                this.evalExpr(arg, "word");
-                this.ins("mov", "a", e.name === "LOW" ? "l" : "h");
-            } else {
-                this.evalExpr(arg, "byte");
-                if (e.name === "HIGH") this.ins("mvi", "a", "00h");
-            }
-            if (want === "word") this.byteToWord();
+    // -------- conditions --------
+
+    // Jump to `target` if `e` is true (or, with when = false, if it is not).
+    private condJump(e: Expr, target: string, when: boolean): void {
+        const c = this.fold(e, "byte");
+        if (c !== null) {
+            if ((c !== 0) === when) this.ins("jmp", target);
             return;
         }
-        const val = e.args[0]!;
-        const count = e.args[1]!;
-        const valT = this.res.typeOf.get(val);
-        const wide = valT?.kind === "word" || valT?.kind === "address";
-        this.evalExpr(val, wide ? "word" : "byte");
-        if (count.kind === "num") {
-            const n = count.value;
-            if (n < 0 || n > (wide ? 15 : 7)) {
-                throw new CodegenError(`${e.name} count out of range`, e.pos);
-            }
-            for (let i = 0; i < n; i++) this.emitShiftOnce(e.name, wide);
-        } else {
-            const loop = this.fresh(`${e.name.toLowerCase()}_loop`);
-            const done = this.fresh(`${e.name.toLowerCase()}_done`);
-            if (wide) this.ins("push", "h");
-            else this.ins("push", "psw");
-            this.evalExpr(count, "byte");
-            this.ins("mov", "c", "a");
-            if (wide) this.ins("pop", "h");
-            else this.ins("pop", "psw");
-            this.label(loop);
-            this.ins("mov", "a", "c");
-            this.ins("ora", "a");
-            this.ins("jz", done);
-            this.emitShiftOnce(e.name, wide);
-            this.ins("dcr", "c");
-            this.ins("jmp", loop);
-            this.label(done);
+        if (e.kind === "bin" && RELATIONAL.has(e.op)) {
+            const cc = this.compare(e);
+            this.ins(when ? cc.yes : cc.no, target);
+            return;
         }
-        if (want === "byte" && wide) this.wordToByte();
-        if (want === "word" && !wide) this.byteToWord();
-    }
-
-    private emitShiftOnce(op: "SHR" | "SHL" | "ROR" | "ROL", wide: boolean): void {
-        if (!wide) {
-            switch (op) {
-                case "SHR": this.ins("ora", "a"); this.ins("rar"); return;
-                case "SHL": this.ins("add", "a"); return;
-                case "ROR": this.ins("rrc"); return;
-                case "ROL": this.ins("rlc"); return;
-            }
+        if (e.kind === "un" && e.op === "NOT" && this.isBoolean(e.arg)) {
+            this.condJump(e.arg, target, !when);
+            return;
         }
-        switch (op) {
-            case "SHL":
-                this.ins("dad", "h");
-                return;
-            case "SHR":
-                this.ins("ora", "a");
-                this.ins("mov", "a", "h");
-                this.ins("rar");
-                this.ins("mov", "h", "a");
-                this.ins("mov", "a", "l");
-                this.ins("rar");
-                this.ins("mov", "l", "a");
-                return;
-            case "ROL": {
-                const skip = this.fresh("rol_skip");
-                this.ins("dad", "h");
-                this.ins("jnc", skip);
-                this.ins("inr", "l");
+        if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) && !this.hasCall(e.rhs)) {
+            // "a AND b" is false, and "a OR b" true, as soon as one side is.
+            if ((e.op === "OR") === when) {
+                this.condJump(e.lhs, target, when);
+                this.condJump(e.rhs, target, when);
+            } else {
+                const skip = this.fresh("skip");
+                this.condJump(e.lhs, skip, !when);
+                this.condJump(e.rhs, target, when);
                 this.label(skip);
-                return;
             }
-            case "ROR":
-                this.ins("mov", "a", "l");
-                this.ins("rrc");
-                this.ins("mov", "a", "h");
-                this.ins("rar");
-                this.ins("mov", "h", "a");
-                this.ins("mov", "a", "l");
-                this.ins("rar");
-                this.ins("mov", "l", "a");
-                return;
+            return;
         }
+        this.evalExpr(e, "byte");
+        this.ins("ora", "a");
+        this.ins(when ? "jnz" : "jz", target);
     }
 
-    private emitWordBitwise(mne: string): void {
-        this.ins("mov", "a", "l");
-        this.ins(mne, "e");
-        this.ins("mov", "l", "a");
-        this.ins("mov", "a", "h");
-        this.ins(mne, "d");
-        this.ins("mov", "h", "a");
+    // Always 0 or 0FFh, so logical and bitwise operators agree.
+    private isBoolean(e: Expr): boolean {
+        if (e.kind === "un") return e.op === "NOT" && this.isBoolean(e.arg);
+        if (e.kind !== "bin") return false;
+        if (RELATIONAL.has(e.op)) return true;
+        return (e.op === "AND" || e.op === "OR") && this.isBoolean(e.lhs) && this.isBoolean(e.rhs);
     }
 
-    private emitCompare(op: BinOp, lhs: Expr, rhs: Expr, t: "byte" | "word", pos: Pos): void {
-        let left = lhs, right = rhs, normOp: BinOp = op;
-        if (op === ">") { left = rhs; right = lhs; normOp = "<"; }
-        else if (op === "<=") { left = rhs; right = lhs; normOp = ">="; }
-
-        this.evalExpr(left, t);
-        if (t === "byte") this.ins("push", "psw");
-        else this.ins("push", "h");
-        this.evalExpr(right, t);
-        const tt = this.fresh("ctrue");
-        const end = this.fresh("cend");
-        if (t === "byte") {
-            this.ins("mov", "b", "a");
-            this.ins("pop", "psw");
-            this.ins("cmp", "b");
-        } else {
-            this.ins("xchg");
-            this.ins("pop", "h");
-            this.ins("mov", "a", "l");
-            if (normOp === "=" || normOp === "<>") {
-                const differ = this.fresh("cne");
+    // Sets the flags for a comparison and returns the jumps that test them.
+    private compare(e: Extract<Expr, { kind: "bin" }>): { yes: string; no: string } {
+        let { op, lhs, rhs } = e;
+        const width = this.widest(lhs, rhs);
+        if (this.fold(lhs, width) !== null) {
+            [lhs, rhs] = [rhs, lhs];
+            op = MIRRORED[op] ?? op;
+        }
+        const n = this.fold(rhs, width);
+        const max = width === "byte" ? 0xff : 0xffff;
+        if (op === "=" || op === "<>") {
+            if (n !== null) this.compareEqualConst(lhs, n, width);
+            else if (width === "byte") this.ins("cmp", this.operandsByte(lhs, rhs));
+            else {
+                this.operandsWord(lhs, rhs);
+                const differ = this.fresh("differ");
+                this.ins("mov", "a", "l");
                 this.ins("cmp", "e");
                 this.ins("jnz", differ);
                 this.ins("mov", "a", "h");
                 this.ins("cmp", "d");
                 this.label(differ);
-            } else {
-                this.ins("sub", "e");
-                this.ins("mov", "a", "h");
-                this.ins("sbb", "d");
             }
+            return op === "=" ? { yes: "jz", no: "jnz" } : { yes: "jnz", no: "jz" };
         }
-        let jmpTrue: string;
-        switch (normOp) {
-            case "=":  jmpTrue = "jz";  break;
-            case "<>": jmpTrue = "jnz"; break;
-            case "<":  jmpTrue = "jc";  break;
-            case ">=": jmpTrue = "jnc"; break;
-            default: throw new CodegenError(`unknown relational op '${op}'`, pos);
+        // x > n is x >= n + 1, and x <= n is x < n + 1.
+        if (n !== null && (n < max || op === "<" || op === ">=")) {
+            const limit = op === ">" || op === "<=" ? n + 1 : n;
+            this.evalExpr(lhs, width);
+            if (width === "byte") this.ins("cpi", hex8(limit));
+            else this.subtractForFlags(limit);
+            return op === "<" || op === "<=" ? { yes: "jc", no: "jnc" } : { yes: "jnc", no: "jc" };
         }
-        this.ins(jmpTrue, tt);
-        this.ins("xra", "a");
-        this.ins("jmp", end);
-        this.label(tt);
+        // Subtract so that carry means "less than": a - b for a < b.
+        const swap = op === ">" || op === "<=";
+        const strict = op === "<" || op === ">";
+        const [a, b] = swap ? [rhs, lhs] : [lhs, rhs];
+        if (width === "byte") this.ins("cmp", this.operandsByte(a, b));
+        else {
+            const [x, y] = this.operandsWord(a, b);
+            this.ins("mov", "a", x[1]!);
+            this.ins("sub", y[1]!);
+            this.ins("mov", "a", x[0]!);
+            this.ins("sbb", y[0]!);
+        }
+        return strict ? { yes: "jc", no: "jnc" } : { yes: "jnc", no: "jc" };
+    }
+
+    // Zero flag <- (e = n)
+    private compareEqualConst(e: Expr, n: number, width: Width): void {
+        this.evalExpr(e, width);
+        if (width === "byte") {
+            if (n === 0) this.ins("ora", "a");
+            else this.ins("cpi", hex8(n));
+        } else if (n === 0) {
+            this.ins("mov", "a", "h");
+            this.ins("ora", "l");
+        } else {
+            const differ = this.fresh("differ");
+            this.ins("mov", "a", "l");
+            this.ins("cpi", hex8(n));
+            this.ins("jnz", differ);
+            this.ins("mov", "a", "h");
+            this.ins("cpi", hex8(n >> 8));
+            this.label(differ);
+        }
+    }
+
+    // Carry <- (HL < n)
+    private subtractForFlags(n: number): void {
+        if ((n & 0xff) !== 0) {
+            this.ins("mov", "a", "l");
+            this.ins("sui", hex8(n));
+            this.ins("mov", "a", "h");
+            this.ins("sbi", hex8(n >> 8));
+        } else {
+            this.ins("mov", "a", "h");
+            this.ins("cpi", hex8(n >> 8));
+        }
+    }
+
+    // A <- 0FFh if the comparison holds, else 0.
+    private emitRelValue(e: Extract<Expr, { kind: "bin" }>): void {
+        const { yes } = this.compare(e);
+        if (yes === "jc" || yes === "jnc") {
+            this.ins("sbb", "a");
+            if (yes === "jnc") this.ins("cma");
+            return;
+        }
+        const end = this.fresh("cend");
         this.ins("mvi", "a", "0FFh");
+        this.ins(yes, end);
+        this.ins("xra", "a");
         this.label(end);
     }
 
-    private widerOperandType(a: Expr, b: Expr): "byte" | "word" {
-        return this.isWide(this.res.typeOf.get(a), this.res.typeOf.get(b)) ? "word" : "byte";
+    // -------- built-in functions --------
+
+    private emitBuiltin(e: Extract<Expr, { kind: "builtin" }>, want: Width): void {
+        const arg = e.args[0]!;
+        const width = this.widthOf(arg);
+        if (e.name === "LOW" || e.name === "HIGH") {
+            const place = this.place(arg);
+            if (e.name === "LOW") this.evalExpr(arg, "byte");
+            else if (place?.width === "word") this.ins("lda", offset(place.label, 1));
+            else {
+                this.evalExpr(arg, width);
+                if (width === "word") this.ins("mov", "a", "h");
+                else this.ins("mvi", "a", "0");
+            }
+            this.convert("byte", want);
+            return;
+        }
+        const wide = width === "word";
+        const count = e.args[1]!;
+        const n = this.fold(count, "byte");
+        if (n !== null) {
+            if (n > (wide ? 15 : 7)) throw new CodegenError(`${e.name} count out of range`, e.pos);
+            this.evalExpr(arg, width);
+            this.shiftConst(e.name, n, wide);
+        } else {
+            this.evalExpr(arg, width);
+            if (this.keepsBC(count) && !wide) {
+                this.ins("mov", "b", "a");
+                this.evalExpr(count, "byte");
+                this.ins("mov", "c", "a");
+                this.ins("mov", "a", "b");
+            } else {
+                this.ins("push", wide ? "h" : "psw");
+                this.evalExpr(count, "byte");
+                this.ins("mov", "c", "a");
+                this.ins("pop", wide ? "h" : "psw");
+            }
+            this.shiftLoop(e.name, wide);
+        }
+        this.convert(width, want);
     }
 
-    private isWide(...types: ({ kind: string } | undefined)[]): boolean {
-        return types.some((t) => t?.kind === "word" || t?.kind === "address");
+    // Shift A or HL by C places.
+    private shiftLoop(name: ShiftName, wide: boolean): void {
+        const loop = this.fresh(`${name.toLowerCase()}_loop`);
+        const done = this.fresh(`${name.toLowerCase()}_done`);
+        this.ins("inr", "c");
+        this.label(loop);
+        this.ins("dcr", "c");
+        this.ins("jz", done);
+        this.shiftOnce(name, wide);
+        this.ins("jmp", loop);
+        this.label(done);
     }
 
-    // The low byte of + - * AND OR XOR depends only on the low bytes of the
-    // operands, so those may be computed in 8 bits.  / and MOD may not.
-    private fitsByte(op: BinOp, lhs: Expr, rhs: Expr): boolean {
-        if ((op === "/" || op === "MOD") && this.widerOperandType(lhs, rhs) === "word") return false;
-        return this.lowByteEvaluable(lhs) && this.lowByteEvaluable(rhs);
-    }
-    private lowByteEvaluable(e: Expr): boolean {
-        if (e.kind === "num") return e.value <= 0xff;
-        if (e.kind === "un") return this.lowByteEvaluable(e.arg);
-        return true;    // nested operators make their own choice
+    private shiftConst(name: ShiftName, n: number, wide: boolean): void {
+        const repeat = (times: number, ...ins: string[]): void => {
+            for (let i = 0; i < times; i++) this.ins(ins[0]!, ...ins.slice(1));
+        };
+        if (!wide) {
+            // Rotate the short way round, then clear the bits that wrapped.
+            if (name === "SHL" && n < 5) { repeat(n, "add", "a"); return; }
+            if (n === 0) return;
+            const right = name === "SHR" || name === "ROR" ? n : 8 - n;
+            if (right <= 4) repeat(right, "rrc");
+            else repeat(8 - right, "rlc");
+            if (name === "SHR") this.ins("ani", hex8(0xff >> n));
+            if (name === "SHL") this.ins("ani", hex8(0xff << n));
+            return;
+        }
+        if (n >= 8 && name === "SHL") {
+            this.ins("mov", "h", "l");
+            this.ins("mvi", "l", "0");
+            repeat(n - 8, "dad", "h");
+        } else if (n >= 8 && name === "SHR") {
+            if (n === 8) this.ins("mov", "l", "h");
+            else {
+                this.ins("mov", "a", "h");
+                this.shiftConst("SHR", n - 8, false);
+                this.ins("mov", "l", "a");
+            }
+            this.ins("mvi", "h", "0");
+        } else if (n <= 3 || name === "SHL") {
+            for (let i = 0; i < n; i++) this.shiftOnce(name, true);
+        } else {
+            this.ins("mvi", "c", hex8(n));
+            const loop = this.fresh(`${name.toLowerCase()}_loop`);
+            this.label(loop);
+            this.shiftOnce(name, true);
+            this.ins("dcr", "c");
+            this.ins("jnz", loop);
+        }
     }
 
+    private shiftOnce(name: ShiftName, wide: boolean): void {
+        if (!wide) {
+            if (name === "SHR") this.ins("ora", "a");
+            if (name === "SHL") this.ins("add", "a");
+            else this.ins({ SHR: "rar", ROR: "rrc", ROL: "rlc" }[name]);
+            return;
+        }
+        if (name === "SHL" || name === "ROL") {
+            this.ins("dad", "h");
+            if (name === "SHL") return;
+            const skip = this.fresh("rol_skip");
+            this.ins("jnc", skip);
+            this.ins("inr", "l");
+            this.label(skip);
+            return;
+        }
+        // Carry in: 0 for SHR, the bit leaving L for ROR.
+        if (name === "SHR") this.ins("ora", "a");
+        else { this.ins("mov", "a", "l"); this.ins("rrc"); }
+        for (const r of ["h", "l"]) {
+            this.ins("mov", "a", r);
+            this.ins("rar");
+            this.ins("mov", r, "a");
+        }
+    }
+
+    private convert(from: Width, to: Width): void {
+        if (from === "byte" && to === "word") this.byteToWord();
+        if (from === "word" && to === "byte") this.wordToByte();
+    }
     private byteToWord(): void {
         this.ins("mov", "l", "a");
         this.ins("mvi", "h", "0");
@@ -887,6 +1308,24 @@ class Codegen {
     }
 }
 
+type Width = "byte" | "word";
+type ShiftName = "SHR" | "SHL" | "ROR" | "ROL";
+type Place = { label: string; width: Width };
+type Element = { decl: Decl; index: Expr; width: Width };
+
+const RELATIONAL = new Set<BinOp>(["=", "<>", "<", ">", "<=", ">="]);
+const MIRRORED: Partial<Record<BinOp, BinOp>> = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
+const BYTE_OPS: Partial<Record<BinOp, string>> = { "+": "add", "-": "sub", AND: "ana", OR: "ora", XOR: "xra" };
+const BYTE_HELPERS: Partial<Record<BinOp, string>> = { "*": "rt_mul8", "/": "rt_div8", MOD: "rt_mod8" };
+const WORD_HELPERS: Partial<Record<BinOp, string>> = { "*": "rt_mul16", "/": "rt_div16", MOD: "rt_mod16" };
+
+// `label + n` with n taken as a signed 16-bit distance.
+function offset(label: string, n: number): string {
+    const v = n & 0xffff;
+    if (v === 0) return label;
+    return v < 0x8000 ? `${label}+${v}` : `${label}-${0x10000 - v}`;
+}
+
 function hex8(n: number): string {
     const s = (n & 0xff).toString(16).toUpperCase().padStart(2, "0");
     return (s[0]! >= "A" ? "0" : "") + s + "h";
@@ -894,9 +1333,4 @@ function hex8(n: number): string {
 function hex16(n: number): string {
     const s = (n & 0xffff).toString(16).toUpperCase().padStart(4, "0");
     return (s[0]! >= "A" ? "0" : "") + s + "h";
-}
-function symName(sym: Sym): string {
-    if (sym.kind === "var" || sym.kind === "param") return sym.decl.name;
-    if (sym.kind === "proc") return sym.proc.name;
-    return "<label>";
 }

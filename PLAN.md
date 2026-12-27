@@ -5,11 +5,13 @@ Correctness first, then speed and size. Ticked items are done.
 ## 1. Correctness
 
 - [x] 8080 simulator with cycle counts in `test/`, so tests check computed results
+- [x] Differential fuzzing of expressions against a reference evaluator
 - [x] Word `=` / `<>` compare both bytes
 - [x] `/`, `MOD` and wide literals keep word precision when the target is a byte
 - [x] Nested calls (`AD(1, AD(2,3))`) no longer overwrite argument slots
 - [x] Several `REGS` arguments no longer overwrite each other
 - [x] Mixed-width multiple assignment stores each target at its own width
+- [x] Byte shifts by a variable count keep the value
 - [x] `DO I = 0 TO 255` ends when the counter wraps
 - [x] Every symbol gets a unique asm label (labels, locals, runtime helpers)
 - [x] `$` inside identifiers and numbers is ignored; malformed numbers are errors
@@ -17,18 +19,18 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 2. Faster, smaller code
 
-- [ ] `IF` / `DO WHILE` branch on CPU flags; `AND` / `OR` / `NOT` short-circuit
-- [ ] Constants and plain variables used directly instead of via `push` / `pop`
-- [ ] `X = X + 1`, constant indexes and arrays at address 0 get short forms
-- [ ] Shift-and-subtract division
-- [ ] Tight `DO I = a TO b` loops
-- [ ] Constant folding; powers of two and small constants become shifts and adds
-- [ ] Unused procedures dropped
-- [ ] Cycle and size limits checked by the test suite
+- [x] `IF` / `DO WHILE` branch on CPU flags; `AND` / `OR` / `NOT` short-circuit
+- [x] Constants and plain variables used directly instead of via `push` / `pop`
+- [x] `X = X + 1`, constant indexes and arrays at address 0 get short forms
+- [x] Shift-and-subtract division
+- [x] Tight `DO I = a TO b` loops
+- [x] Constant folding; powers of two and small constants become shifts and adds
+- [x] Unused procedures dropped
+- [x] Cycle and size limits checked by the test suite
 
 ## 3. Structured output and peephole pass
 
-- [ ] Codegen emits instruction objects instead of strings
+- [x] Codegen emits instruction objects instead of strings
 - [ ] Peephole: reloads after stores, jumps to jumps, `call` + `ret`, dead code
 
 ## 4. Trusted npm releases
