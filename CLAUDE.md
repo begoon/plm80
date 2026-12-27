@@ -36,6 +36,8 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | `src/parser.ts` | Recursive-descent parser. `parse(tokens) -> Program`. Throws `ParseError` with source position. |
 | `src/sema.ts` | Two-pass analyzer: hoist decls/procs/labels, then walk statements and type expressions. Produces `Resolution { global, scopeOf, symOf, typeOf, sigOf }` via maps — **does not rewrite the AST**. Throws `SemaError`. |
 | `src/codegen.ts` | Tree-walking emitter → asm8 text. Consults `Resolution` for symbol kinds and label names. Throws `CodegenError` for unsupported constructs (always with a position and a hint). |
+| `src/asm.ts` | Instruction objects (`Line`) and their asm8 text form. |
+| `src/peephole.ts` | Jump simplification and redundant-load removal on the instruction stream. `AT` variables are volatile. |
 | `src/labels.ts` | Gives every symbol a unique asm label (`foo`, `proc_x`, numeric suffix on collision). Always go through it. |
 | `src/cli.ts` | Argument parsing; chooses which stage to run (`--tokens`, `--ast`, `--check`, otherwise full compile). |
 
@@ -43,7 +45,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 
 Two conventions live side by side. Details are in `info/calling-convention.md`.
 
-- **Default (internal + plain `AT`)**: arguments written to static slots named `<proc>_<param>` (lowercased), result in `A` (byte) or `HL` (word/address), all registers clobbered by callee. Safe because expression codegen always spills live intermediates via `push psw`/`push h` before emitting another `call`.
+- **Default (internal + plain `AT`)**: arguments written to static slots named `<proc>_<param>` (lowercased), result in `A` (byte) or `HL` (word/address), all registers clobbered by callee. Safe because live intermediates are pushed before anything that might `call` (`hasCall`), and `B`/`C` hold one only across code that `keepsBC`.
 - **`REGS(...)`** attribute on `AT` procedures: each param is moved into a named register (`A B C D E H L` for byte, `HL DE BC` for word/address) instead of a static slot. Return convention unchanged.
 
 Sema enforces register width matches param type; `REGS` without `AT` is a parse error; param count must equal regs count.
@@ -51,6 +53,8 @@ Sema enforces register width matches param type; `REGS` without `AT` is a parse 
 ## v0 subset
 
 **Supported:** `DECLARE` (scalar + `(n)` arrays for BYTE/WORD/ADDRESS, `INITIAL` with numbers or strings for byte arrays, multi-name `DECLARE (A, B, ...) TYPE;`, `AT (addr)`, `LITERALLY` via token-stream preprocess), `PROCEDURE`/`END` (with params, return type, `AT`, `REGS`, and body `DECLARE`s for param types), assignment (single + multi-target, scalar + indexed LHS), `IF/THEN/ELSE`, `DO...END`, `DO WHILE`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL` with args, `RETURN` with value, labels + `GO TO` / `GOTO`, `.` address-of.
+
+Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
 
 Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`.
 
@@ -91,6 +95,9 @@ Test files:
 - `test/sema.test.ts` — resolution, typing, arity, scope, call-vs-index.
 - `test/codegen.test.ts` — string-match on emitted asm + assembly round-trip via `asm8080`.
 - `test/run.test.ts` — compile, assemble and execute on the bundled 8080 simulator (`test/sim.ts`), then check memory. Milliseconds per case; prefer this for new codegen behaviour.
+- `test/fuzz.test.ts` — random expressions and programs against a reference evaluator. `FUZZ_SEED=n FUZZ_CASES=n` for longer runs; do that after any codegen or peephole change.
+- `test/bench.test.ts` — cycle and size limits; `BENCH=1` prints the figures. Lower the limits when they improve.
+- `test/peephole.test.ts` — rewrite rules.
 - `test/e2e.test.ts` — compile → assemble → run under rk86 → grep stdout for expected output. ~1.5s per case.
 
 When changing codegen, expect to update codegen.test.ts golden patterns. When changing parser, most sema and codegen tests should still pass unchanged — if they don't, something unintended changed.

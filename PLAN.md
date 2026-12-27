@@ -13,6 +13,7 @@ Correctness first, then speed and size. Ticked items are done.
 - [x] Mixed-width multiple assignment stores each target at its own width
 - [x] Byte shifts by a variable count keep the value
 - [x] `DO I = 0 TO 255` ends when the counter wraps
+- [x] `AT` variables declared inside a procedure get their address
 - [x] Every symbol gets a unique asm label (labels, locals, runtime helpers)
 - [x] `$` inside identifiers and numbers is ignored; malformed numbers are errors
 - [x] Recursion is a compile error until `REENTRANT` exists
@@ -31,7 +32,7 @@ Correctness first, then speed and size. Ticked items are done.
 ## 3. Structured output and peephole pass
 
 - [x] Codegen emits instruction objects instead of strings
-- [ ] Peephole: reloads after stores, jumps to jumps, `call` + `ret`, dead code
+- [x] Peephole: reloads after stores, jumps to jumps, `call` + `ret`, dead code
 
 ## 4. Trusted npm releases
 

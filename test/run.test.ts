@@ -191,3 +191,7 @@ describe("symbol names", () => {
         expect(byte("DECLARE FOO$BAR BYTE; FOOBAR = 1010$0101B; Q = FOO$BAR;")).toBe(0xa5);
     });
 });
+
+test("AT variable declared inside a procedure", () => {
+    expect(byte("P: PROCEDURE; DECLARE Z BYTE AT (0E002H); Z = 7; END P; CALL P;")).toBe(7);
+});

@@ -13,7 +13,7 @@ type Bench = { name: string; source: string; cycles: number; size: number; check
 const BENCHES: Bench[] = [
     {
         name: "sum", source: example("sum").replace("DECLARE RESULT BYTE;", "DECLARE RESULT BYTE AT (0E000H);"),
-        cycles: 1_322, size: 85,
+        cycles: 1_315, size: 83,
         check: (r) => expect(r.byte(0xe000)).toBe(36),
     },
     {
@@ -21,7 +21,7 @@ const BENCHES: Bench[] = [
         check: (r) => expect(bytes(r, 0x76d0, 2340)).toEqual(Array.from({ length: 2340 }, (_, i) => i & 0xff)),
     },
     {
-        name: "sieve", cycles: 653_523, size: 1149,
+        name: "sieve", cycles: 621_545, size: 1140,
         source: `
             DECLARE F BYTE(1000); DECLARE (I, J) ADDRESS; DECLARE N ADDRESS AT (0E000H);
             N = 0;

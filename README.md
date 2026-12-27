@@ -15,7 +15,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 ## Status
 
 - Lexer, recursive-descent parser, semantic analyzer, codegen: **working for the v0 subset**.
-- 73 passing tests (lexer, parser, sema, codegen, and live end-to-end runs under the rk86 emulator).
+- Tested at every stage, plus an 8080 simulator, differential fuzzing against a reference evaluator, and live runs under the rk86 emulator.
 - CI on every push/PR via GitHub Actions.
 - Two example programs assemble to valid 8080 binaries and run under the real monitor ROM.
 
@@ -188,7 +188,8 @@ Design choices worth calling out:
 
 - **No AST rewriting.** The semantic analyzer produces a side table (`symOf`, `typeOf`, `sigOf`, `scopeOf`, `global`) via `Map`s keyed by AST node identity. Codegen consults it. The AST itself stays a plain data tree, which keeps each stage focused and makes it cheap to add new analyses later.
 - **Static allocation model.** All variables — globals, locals, parameters — get a labeled `ds` / `db` / `dw` slot. No stack frames, no frame pointer. This matches PL/M-80's default (non-`REENTRANT`) semantics and produces very small binaries, at the cost of no recursion.
-- **Typed expression codegen.** Expressions evaluate into `A` when the target type is byte, `HL` when word/address. Intermediates spill onto the 8080 stack via `push psw` / `push h`. Byte↔word conversions go through two small helpers (`byteToWord` / `wordToByte`).
+- **Typed expression codegen.** Expressions evaluate into `A` when the target type is byte, `HL` when word/address. Constants and variables are used in place; other intermediates wait in `B`/`C` or on the 8080 stack. Conditions jump directly on CPU flags.
+- **Peephole pass.** Codegen emits instruction objects, not text, so a final pass can thread jumps, turn `call` + `ret` into `jmp`, and drop redundant loads.
 - **Strict TypeScript.** `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`. This catches a lot of would-be codegen bugs at compile time.
 
 ---
@@ -213,6 +214,7 @@ plm-80/
 │  ├─ parser.ts     # recursive-descent parser
 │  ├─ sema.ts       # scopes, resolution, typing
 │  ├─ codegen.ts    # AST + Resolution -> asm8 text
+│  ├─ peephole.ts   # clean-up of the instruction stream
 │  └─ cli.ts        # argument parsing + stage selection
 ├─ test/
 │  ├─ lexer.test.ts
@@ -266,10 +268,9 @@ Rough ordering, highest leverage first within each group.
 
 ### Tooling and quality
 
-1. **Peephole optimizer.** Coalesce `mvi a,X / mov r,a` into `mvi r,X`, drop redundant `mov r,r`, fuse adjacent pointer increments, fold `lxi h,0 / dad d` patterns. The monitor ROM is only 2 KB and every byte on an 8080 system competes for space.
-2. **Listing output.** Interleaved PL/M source + emitted assembly with addresses, matching Intel's original PLM-80 listing format. Makes it easy to audit codegen quality by eye.
-3. **Editor integration.** `--check` already emits positioned errors. Wrapping it in a minimal LSP (diagnostics only) gives inline squigglies in VS Code and Zed for free.
-4. **Richer diagnostics.** "Did you mean…" for mistyped identifiers, caret-under-token source rendering, typed `expected X, got Y` mismatches.
+1. **Listing output.** Interleaved PL/M source + emitted assembly with addresses, matching Intel's original PLM-80 listing format. Makes it easy to audit codegen quality by eye.
+2. **Editor integration.** `--check` already emits positioned errors. Wrapping it in a minimal LSP (diagnostics only) gives inline squigglies in VS Code and Zed for free.
+3. **Richer diagnostics.** "Did you mean…" for mistyped identifiers, caret-under-token source rendering, typed `expected X, got Y` mismatches.
 
 ### Examples and reach
 

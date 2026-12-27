@@ -33,12 +33,12 @@ function gen(rand: (n: number) => number, depth: number): Node {
     const leaf = (): Node => {
         switch (rand(6)) {
             case 0: case 1: {
-                const name = pick(["X", "Y", "Z"] as const), v = BYTES[name];
-                return { text: name, width: 8, eval: () => v };
+                const name = pick(["X", "Y", "Z"] as const);
+                return { text: name, width: 8, eval: () => BYTES[name] };
             }
             case 2: case 3: {
-                const name = pick(["U", "V", "W"] as const), v = WORDS[name];
-                return { text: name, width: 16, eval: (w) => mask(v, w) };
+                const name = pick(["U", "V", "W"] as const);
+                return { text: name, width: 16, eval: (w) => mask(WORDS[name], w) };
             }
             case 4: {
                 const v = pick([0, 1, 2, 3, 5, 7, 8, 10, 16, 100, 128, 255]);
@@ -56,9 +56,8 @@ function gen(rand: (n: number) => number, depth: number): Node {
     if (kind === 1) {
         const wide = rand(2) === 1, table = wide ? WA : BA;
         const off = rand(4), name = pick(["I", "J"] as const), i = { I: 1, J: 4 }[name];
-        const v = table[i + off]!;
         const text = `${wide ? "WA" : "BA"}(${rand(3) === 0 ? String(i + off) : off ? `${name} + ${off}` : name})`;
-        return { text, width: wide ? 16 : 8, eval: (w) => mask(v, w) };
+        return { text, width: wide ? 16 : 8, eval: (w) => mask(table[i + off]!, w) };
     }
     const a = gen(rand, depth - 1);
     if (kind === 2) {
@@ -182,3 +181,117 @@ function isSafe(e: Node): boolean {
     e.eval(16); e.eval(8);
     return !divByZero;
 }
+
+/*  Whole programs: statements run on the simulator and on this
+    interpreter, then every variable is compared.                       */
+
+type Step = { text: string; run(): void };
+
+const B_NAMES = ["X", "Y", "Z"] as const, W_NAMES = ["U", "V", "W"] as const;
+
+function genStmt(rand: (n: number) => number, depth: number, loops: number): Step {
+    const pick = <T>(xs: readonly T[]): T => xs[rand(xs.length)]!;
+    const value = (): Node => {
+        const e = gen(rand, rand(3));
+        return /^\d+$/.test(e.text) ? { ...e, text: `(0 + ${e.text})` } : e;
+    };
+    const block = (n: number): Step => {
+        const steps = Array.from({ length: 1 + rand(n) }, () => genStmt(rand, depth - 1, loops));
+        return { text: `DO; ${steps.map((s) => s.text).join(" ")} END;`, run: () => steps.forEach((s) => s.run()) };
+    };
+    switch (depth > 0 ? rand(10) : rand(6)) {
+        case 0: case 1: {
+            const t = pick(B_NAMES), e = value();
+            return { text: `${t} = ${e.text};`, run: () => { BYTES[t] = e.eval(8); } };
+        }
+        case 2: {
+            const t = pick(W_NAMES), e = value();
+            return { text: `${t} = ${e.text};`, run: () => { WORDS[t] = e.eval(16); } };
+        }
+        case 3: {
+            const e = value(), i = pick([...B_NAMES, 3]), wide = rand(2) === 1;
+            const at = (): number => (i === 3 ? 3 : BYTES[i as "X"]) & 7;
+            return {
+                text: `${wide ? "WA" : "BA"}(${i} AND 7) = ${e.text};`,
+                run: () => { const v = e.eval(wide ? 16 : 8); if (wide) WA[at()] = v; else BA[at()] = v; },
+            };
+        }
+        case 4: {
+            const t = pick(B_NAMES), n = pick([1, 2, 5]), op = pick(["+", "-"]);
+            return { text: `${t} = ${t} ${op} ${n};`, run: () => { BYTES[t] = mask(BYTES[t] + (op === "+" ? n : -n), 8); } };
+        }
+        case 5: {
+            const b = pick(B_NAMES), w = pick(W_NAMES), e = value();
+            if (rand(2) === 0) {
+                return { text: `${w}, ${b} = ${e.text};`, run: () => { const v = e.eval(16); WORDS[w] = v; BYTES[b] = mask(v, 8); } };
+            }
+            return { text: `CALL SETX(${e.text});`, run: () => { const v = e.eval(8); BYTES.X = v; if (v > 100) WORDS.U = v; } };
+        }
+        case 6: case 7: {
+            const c = value(), yes = block(3), no = rand(2) === 1 ? block(3) : null;
+            return {
+                text: `IF ${c.text} THEN ${yes.text}${no ? ` ELSE ${no.text}` : ""}`,
+                run: () => { if (c.eval(8) !== 0) yes.run(); else no?.run(); },
+            };
+        }
+        case 8: {
+            // The counters K0.. are not touched by the generated bodies.
+            if (loops === 3) return block(2);
+            const k = `K${loops}`, from = rand(4), to = pick([0, 3, 5, 255]), by = to === 255 ? 60 : 1 + rand(3);
+            const steps = Array.from({ length: 1 + rand(3) }, () => genStmt(rand, depth - 1, loops + 1));
+            return {
+                text: `DO ${k} = ${from} TO ${to}${by === 1 ? "" : ` BY ${by}`}; ${steps.map((s) => s.text).join(" ")} END;`,
+                run: () => { for (let i = from; i <= to; i += by) steps.forEach((s) => s.run()); },
+            };
+        }
+        default: {
+            if (loops === 3) return block(2);
+            const k = `K${loops}`, c = value(), n = 1 + rand(4);
+            const steps = Array.from({ length: 1 + rand(3) }, () => genStmt(rand, depth - 1, loops + 1));
+            return {
+                text: `${k} = 0; DO WHILE (${k} < ${n}) AND (${c.text} <> 0); ${k} = ${k} + 1; ${steps.map((s) => s.text).join(" ")} END;`,
+                run: () => {
+                    for (let i = 0; i < n && c.eval(c.width) !== 0; i++) steps.forEach((s) => s.run());
+                },
+            };
+        }
+    }
+}
+
+test(`${CASES} random programs match the reference interpreter`, () => {
+    const rand = rng(SEED + 1000);
+    const ba = [...BA], wa = [...WA];
+    let checked = 0;
+    for (let n = 0; n < CASES; n++) {
+        for (const k of B_NAMES) BYTES[k] = rand(256);
+        for (const k of W_NAMES) WORDS[k] = rand(65536);
+        BA.splice(0, 8, ...ba);
+        WA.splice(0, 8, ...wa);
+        const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
+        const text = body.map((s) => s.text).join("\n");
+        const src = `
+            DECLARE OUT ADDRESS(6) AT (0E000H); DECLARE BOUT BYTE(8) AT (0E010H); DECLARE WOUT ADDRESS(8) AT (0E020H);
+            DECLARE (X, Y, Z, I, J, K0, K1, K2, N0, N1, N2, N3, N4, N5, N6, N7) BYTE; DECLARE (U, V, W) ADDRESS;
+            DECLARE BA BYTE(8) INITIAL(${BA.join(", ")}); DECLARE WA ADDRESS(8) INITIAL(${WA.join(", ")});
+            ID: PROCEDURE(A, B) ADDRESS; DECLARE (A, B) ADDRESS; RETURN A - B; END ID;
+            SETX: PROCEDURE(B); DECLARE B BYTE; X = B; IF B <= 100 THEN RETURN; U = B; END SETX;
+            ${Object.entries({ ...BYTES, ...WORDS }).map(([k, v]) => `${k} = ${v};`).join(" ")}
+            I = 1; J = 4; ${ba.map((_, i) => `N${i} = ${i};`).join(" ")}
+            ${text}
+            OUT(0) = X; OUT(1) = Y; OUT(2) = Z; OUT(3) = U; OUT(4) = V; OUT(5) = W;
+            DO I = 0 TO 7; BOUT(I) = BA(I); WOUT(I) = WA(I); END;`;
+        divByZero = false;
+        body.forEach((s) => s.run());
+        if (divByZero) continue;
+        checked++;
+        const want = [BYTES.X, BYTES.Y, BYTES.Z, WORDS.U, WORDS.V, WORDS.W, ...BA, ...WA];
+        let got: unknown;
+        try {
+            const r = runPlm(src, 50_000_000);
+            const words = (at: number, k: number): number[] => Array.from({ length: k }, (_, i) => r.word(at + 2 * i));
+            got = [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8)];
+        } catch (err) { got = String(err); }
+        expect([`program ${n}:\n${text}`, got]).toEqual([`program ${n}:\n${text}`, want]);
+    }
+    expect(checked).toBeGreaterThan(CASES / 3);
+}, 120_000);

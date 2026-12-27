@@ -6,6 +6,7 @@ import type {
 import { format, op, parseAsm, type Line } from "./asm.ts";
 import { Labels } from "./labels.ts";
 import { canReach, type Resolution } from "./sema.ts";
+import { peephole } from "./peephole.ts";
 import { RUNTIME, RUNTIME_NEEDS } from "./runtime.ts";
 
 export type CodegenOptions = {
@@ -70,6 +71,9 @@ class Codegen {
             this.out.push(...parseAsm(body));
         }
 
+        const shared = new Set(this.absoluteDecls().map((d) => this.labels.ofDecl(d)));
+        this.out = peephole(this.out, (label) => shared.has(label));
+
         this.blank();
         this.emitData();
         this.ins("end");
@@ -85,12 +89,15 @@ class Codegen {
         return roots.some((r) => canReach(this.res, r, proc));
     }
 
+    private absoluteDecls(): Decl[] {
+        return this.program.items.flatMap((it) => it.kind === "proc" ? it.body : [it])
+            .filter((it): it is Decl => it.kind === "decl" && it.at !== undefined);
+    }
+
     private emitAbsoluteEqus(): void {
-        const equs: { label: string; addr: number }[] = [];
+        const equs = this.absoluteDecls().map((d) => ({ label: this.labels.ofDecl(d), addr: d.at! }));
         for (const item of this.program.items) {
-            if (item.kind === "decl" && item.at !== undefined) {
-                equs.push({ label: this.labels.ofDecl(item), addr: item.at });
-            } else if (item.kind === "proc" && item.at !== undefined) {
+            if (item.kind === "proc" && item.at !== undefined) {
                 equs.push({ label: this.labels.ofProc(item), addr: item.at });
             }
         }
