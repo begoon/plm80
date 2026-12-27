@@ -33,8 +33,8 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 4. Trusted npm releases
 
-- [ ] `publish.yml`: a `vX.Y.Z` tag on `main` publishes through OIDC, no npm token
-- [ ] `repository.url` matches the GitHub repository
+- [x] `publish.yml`: a `vX.Y.Z` tag on `main` publishes through OIDC, no npm token
+- [x] `repository.url` matches the GitHub repository
 - [ ] Trusted publisher configured on npmjs.com (manual, see `RELEASING.md`)
 
 ## 5. Language

@@ -15,7 +15,7 @@ Operational context for future Claude sessions working on this repo. For the pub
 just ci              # bun install --frozen-lockfile, typecheck, full tests
 just demo            # compile + assemble + run docs/examples/greeting.plm under rk86
 just run <NAME>      # same, for any docs/examples/<NAME>.plm
-just publish         # ci + npm version patch + npm publish (prepublishOnly reruns typecheck/test/build)
+just bump            # ci + npm version patch; then `just tag` publishes via CI (see RELEASING.md)
 just build-playground  # bundle the browser playground in docs/
 just serve-playground  # build + serve the playground on :8733
 bun test             # just the test suite

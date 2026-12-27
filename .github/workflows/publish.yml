@@ -1,0 +1,85 @@
+name: publish
+
+# Publishes plm80 to npm. Push a tag vX.Y.Z on main after setting X.Y.Z in
+# package.json; see RELEASING.md.
+#
+# npm: trusted publishing (OIDC), so the repository holds no npm token. The
+# trusted publisher on npmjs.com names this repository, this workflow file
+# and the environment "npm".
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check tag and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Verify the release tag
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          test "$GITHUB_REF_NAME" = "v$version" || {
+            echo "tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "tag $GITHUB_REF_NAME is not on main"
+            exit 1
+          }
+      - uses: extractions/setup-just@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: just ci
+
+  npm:
+    name: publish to npm
+    needs: check
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/plm80
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      # No registry-url: it makes setup-node write an .npmrc that expects
+      # NODE_AUTH_TOKEN, which gets in the way of the OIDC exchange.
+      # Trusted publishing needs npm 11.5.1 or later; Node 26 ships npm 11.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Check the built compiler under Node
+        run: |
+          node dist/cli.js docs/examples/greeting.plm --org 0 -o "$RUNNER_TEMP/smoke.asm"
+          grep -q 'call puts' "$RUNNER_TEMP/smoke.asm"
+      - name: Check the package contents
+        shell: bash
+        run: |
+          npm pack --dry-run 2>&1 | tee "$RUNNER_TEMP/pack.log"
+          grep -q 'dist/cli.js' "$RUNNER_TEMP/pack.log"
+      - name: Publish to npm
+        shell: bash
+        run: |
+          # A version npm already has counts as done, so the workflow can be
+          # re-run. npm view may lag behind a fresh publish; read publish's
+          # own refusal instead.
+          log="$RUNNER_TEMP/publish.log"
+          if npm publish --access public --provenance 2>&1 | tee "$log"; then
+            exit 0
+          fi
+          if grep -q 'cannot publish over the previously published versions' "$log"; then
+            echo "this version is already on npm; nothing to publish."
+            exit 0
+          fi
+          exit 1

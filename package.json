@@ -16,13 +16,13 @@
   ],
   "author": "Alexander Demin",
   "license": "MIT",
-  "homepage": "https://github.com/begoon/plm-80",
+  "homepage": "https://github.com/begoon/plm80",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/begoon/plm-80.git"
+    "url": "git+https://github.com/begoon/plm80.git"
   },
   "bugs": {
-    "url": "https://github.com/begoon/plm-80/issues"
+    "url": "https://github.com/begoon/plm80/issues"
   },
   "type": "module",
   "bin": {

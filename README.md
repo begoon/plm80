@@ -63,7 +63,7 @@ Requirements: [Bun](https://bun.sh), [just](https://github.com/casey/just).
 
 ```bash
 git clone <this-repo>
-cd plm-80
+cd plm80
 just ci          # installs deps, typechecks, runs full test suite (including rk86 e2e)
 just demo        # compiles docs/examples/greeting.plm and runs it under the Radio-86RK emulator
 ```

@@ -20,10 +20,17 @@ run NAME:
     bunx asm8080 build/{{ NAME }}.asm -o build
     bunx rk86 --exit-halt build/{{ NAME }}.bin
 
-# Bump patch version and publish to npm (prepublishOnly runs typecheck + test + build)
-publish: ci
-    npm version patch --no-git-tag-version
-    npm publish
+# plm80 is published to npm by .github/workflows/publish.yml when a vX.Y.Z tag
+# is pushed on main; see RELEASING.md.
+
+# Run the checks and set the next version: `just bump` or `just bump minor`
+bump part="patch": ci
+    npm version {{ part }} --no-git-tag-version
+
+# Tag the current version and push the tag, which publishes it
+tag:
+    git tag "v$(node -p 'require("./package.json").version')"
+    git push origin "v$(node -p 'require("./package.json").version')"
 
 # Build the browser playground bundle
 build-playground:
