@@ -1936,6 +1936,10 @@ class Scope {
     return this.table.get(name) ?? this.parent?.lookup(name);
   }
 }
+var PREDECLARED_CALLS = new Map([
+  ["MOVE", { name: "MOVE", args: 3 }],
+  ["TIME", { name: "TIME", args: 1 }]
+]);
 
 class SemaError extends Error {
   pos;
@@ -1955,6 +1959,8 @@ function analyze(program) {
     addressTaken: new Set,
     inInterrupt: new Set,
     outsideInterrupt: new Set,
+    predeclared: new Map,
+    constOf: new Map,
     baseOf: new Map,
     memberOf: new Map
   };
@@ -2253,6 +2259,14 @@ class Analyzer {
         return;
       case "call": {
         const sym = scope.lookup(s.name);
+        const known = sym ? undefined : PREDECLARED_CALLS.get(s.name);
+        if (known) {
+          this.checkArgCount(s, known.args);
+          this.res.predeclared.set(s, known.name);
+          for (const a of s.args)
+            this.typeExpr(a, scope);
+          return;
+        }
         if (!sym)
           throw new SemaError(`undefined procedure '${s.name}'`, s.pos);
         if (sym.kind !== "proc")
@@ -2344,6 +2358,58 @@ class Analyzer {
       this.typeExpr(e.memberIndex, scope);
     return member.type.kind === "array" ? member.type.element : member.type.kind;
   }
+  checkArgCount(call, n) {
+    if (call.args.length !== n) {
+      throw new SemaError(`${call.name} takes ${n} argument${n === 1 ? "" : "s"}, got ${call.args.length}`, call.pos);
+    }
+  }
+  predeclaredFunction(e, scope) {
+    if (!["DEC", "LENGTH", "LAST", "SIZE"].includes(e.name))
+      return null;
+    this.checkArgCount(e, 1);
+    const arg = e.args[0];
+    if (e.name === "DEC") {
+      this.typeExpr(arg, scope);
+      this.res.predeclared.set(e, "DEC");
+      return { kind: "byte" };
+    }
+    const { count, unit } = this.extent(arg, scope);
+    if (e.name !== "SIZE" && count === null)
+      throw new SemaError(`${e.name} needs an array`, arg.pos);
+    const value = e.name === "SIZE" ? (count ?? 1) * unit : e.name === "LENGTH" ? count : count - 1;
+    this.res.constOf.set(e, value);
+    return { kind: value > 255 ? "word" : "byte" };
+  }
+  extent(e, scope) {
+    if (e.kind !== "ref" && e.kind !== "call" && e.kind !== "index" && e.kind !== "member") {
+      throw new SemaError(`expected the name of a variable`, e.pos);
+    }
+    const sym = scope.lookup(e.name);
+    if (!sym)
+      throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
+    if (sym.kind !== "var" && sym.kind !== "param")
+      throw new SemaError(`'${e.name}' is not a variable`, e.pos);
+    const whole = extentOf(sym.decl.type);
+    if (e.kind === "ref")
+      return whole;
+    if (e.kind === "member") {
+      const { type } = sym.decl;
+      if (type.kind !== "struct")
+        throw new SemaError(`'${e.name}' is not a STRUCTURE`, e.pos);
+      const member = type.members.find((m) => m.name === e.member);
+      if (!member)
+        throw new SemaError(`structure '${e.name}' has no member '${e.member}'`, e.pos);
+      const all = extentOf(member.type);
+      if (!e.memberIndex)
+        return all;
+      if (all.count === null)
+        throw new SemaError(`member '${e.member}' is not an array`, e.pos);
+      return { count: null, unit: all.unit };
+    }
+    if (whole.count === null)
+      throw new SemaError(`'${e.name}' is not an array`, e.pos);
+    return { count: null, unit: whole.unit };
+  }
   typeExpr(e, scope) {
     const cached = this.res.typeOf.get(e);
     if (cached)
@@ -2396,6 +2462,9 @@ class Analyzer {
       }
       case "call": {
         const sym = scope.lookup(e.name);
+        const predeclared = sym ? null : this.predeclaredFunction(e, scope);
+        if (predeclared)
+          return predeclared;
         if (!sym)
           throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
         this.res.symOf.set(e, sym);
@@ -2496,6 +2565,19 @@ function canReach(res, from, to, seen = new Set) {
       return true;
   }
   return false;
+}
+function extentOf(t) {
+  switch (t.kind) {
+    case "byte":
+      return { count: null, unit: 1 };
+    case "word":
+    case "address":
+      return { count: null, unit: 2 };
+    case "array":
+      return { count: t.size, unit: t.element === "byte" ? 1 : 2 };
+    case "struct":
+      return { count: t.count ?? null, unit: t.stride };
+  }
 }
 function scalarOf(t, pos, allowScalarOnly) {
   if (t.kind === "struct")
@@ -2922,6 +3004,34 @@ function dropLoads(code, isVolatile) {
 
 // src/runtime.ts
 var RUNTIME = {
+  rt_move: `rt_move:
+    mov  a, b
+    ora  c
+    rz
+    dcx  b
+    inr  b
+    inr  c
+rt_move_loop:
+    mov  a, m
+    stax d
+    inx  h
+    inx  d
+    dcr  c
+    jnz  rt_move_loop
+    dcr  b
+    jnz  rt_move_loop
+    ret`,
+  rt_time: `rt_time:
+    ora  a
+    rz
+rt_time_loop:
+    mvi  b, 12
+rt_time_unit:
+    dcr  b
+    jnz  rt_time_unit
+    dcr  a
+    jnz  rt_time_loop
+    ret`,
   rt_mul8: `rt_mul8:
     mov  c, a
     mvi  a, 0
@@ -3466,7 +3576,10 @@ class Codegen {
         this.emitCase(s);
         return;
       case "call":
-        this.emitCall(s.name, s.args, s.pos);
+        if (this.res.predeclared.has(s))
+          this.emitPredeclared(s);
+        else
+          this.emitCall(s.name, s.args, s.pos);
         return;
       case "return":
         this.spill();
@@ -3943,6 +4056,36 @@ class Codegen {
     if (this.reg)
       this.ins("pop", "b");
   }
+  emitPredeclared(s) {
+    if (this.res.predeclared.get(s) === "TIME") {
+      this.evalValue(s.args[0], "byte");
+      this.callRuntime("rt_time");
+      return;
+    }
+    if (this.reg)
+      this.ins("push", "b");
+    this.emitRegArgs(s.args, ["word", "word", "word"], ["BC", "HL", "DE"], s.pos);
+    this.usedRuntime.add("rt_move");
+    this.ins("call", "rt_move");
+    if (this.reg)
+      this.ins("pop", "b");
+  }
+  emitDecimal(sum) {
+    if (sum.kind !== "bin" || sum.op !== "+") {
+      this.evalExpr(sum, "byte");
+      this.ins("ora", "a");
+    } else {
+      const swap = this.fold(sum.lhs, "byte") !== null;
+      const [lhs, rhs] = swap ? [sum.rhs, sum.lhs] : [sum.lhs, sum.rhs];
+      const n = this.fold(rhs, "byte");
+      if (n !== null) {
+        this.evalExpr(lhs, "byte");
+        this.ins("adi", hex8(n));
+      } else
+        this.ins("add", this.operandsByte(lhs, rhs));
+    }
+    this.ins("daa");
+  }
   emitSlotArgs(proc, args, widths) {
     const scope = this.res.scopeOf.get(proc);
     const store = (i) => {
@@ -4036,6 +4179,10 @@ class Codegen {
     switch (e.kind) {
       case "num":
         return cut(e.value);
+      case "call": {
+        const v = this.res.constOf.get(e);
+        return v === undefined ? null : cut(v);
+      }
       case "un": {
         const v = this.fold(e.arg, this.widthOf(e.arg) === "word" ? "word" : want);
         if (v === null)
@@ -4190,6 +4337,8 @@ class Codegen {
     return known === null ? null : { label: offset(this.labels.ofDecl(at.decl), known), width: at.width };
   }
   hasCall(e, target) {
+    if (this.res.constOf.has(e))
+      return false;
     switch (e.kind) {
       case "num":
       case "str":
@@ -4331,6 +4480,11 @@ class Codegen {
     switch (e.kind) {
       case "ref":
       case "call": {
+        if (e.kind === "call" && this.res.predeclared.has(e)) {
+          this.emitDecimal(e.args[0]);
+          this.convert("byte", want);
+          return;
+        }
         const sym = this.res.symOf.get(e);
         if (sym?.kind !== "proc")
           throw new CodegenError(`'${e.name}' has no value`, e.pos);
@@ -5157,7 +5311,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 08:24:11";
+var BUILD_TIME = "2026-12-28 08:36:00";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
