@@ -26,15 +26,16 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
 | Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
-| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
+| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `INPUT(port)` |
-| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution |
+| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE` |
+| Values in expressions | `'A'` and `'AB'` as numbers, `(A := B + 1)`, `.('TEXT', 13, 10)` and `.'TEXT'` for the address of constants |
 
 ### Not yet implemented
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- Nested procedures.
+- Nested procedures, and `DECLARE` inside a `DO` block.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
 - Built-ins: `DOUBLE`, `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `MEMORY`, `STACKPTR`, and `PLUS` / `MINUS`.
@@ -80,7 +81,7 @@ bunx rk86 --exit-halt foo.bin          # run on a Radio-86RK emulator
 | Flag | Purpose |
 | --- | --- |
 | `-o <path>` | Output `.asm` path (default: input name with `.plm` replaced by `.asm`). |
-| `--org <hex>` | `org` address for the code section. Default `0100h`. Pass `0` for Radio-86RK. |
+| `--org <hex>` | `org` address for the code section. Default: the program's own `100H:` line, or `0100h`. Pass `0` for Radio-86RK. |
 | `--stack <hex>` | Emit `lxi sp, <hex>` as the first instruction. For rk86 pass `76CFh` (just below video memory). |
 | `--no-vectors` | Do not place jumps to `INTERRUPT` procedures at `8 * n`. |
 | `--tokens` | Dump the token stream and exit. |
@@ -142,6 +143,36 @@ just serve-playground    # bundles docs/playground.js, serves docs/ on :8733
 | `OUTPUT(n) = value;` | Writes a byte to I/O port `n`, also a constant. |
 
 The names are not reserved: if a program declares its own `MOVE` or `SIZE`, that one is used.
+
+---
+
+## Conditions
+
+`IF` and `DO WHILE` look only at the lowest bit of their condition, as Intel's compiler does. Comparisons give `0FFH` or `0`, so they work as expected. A number is true when it is odd:
+
+```plm
+IF COUNT THEN ...          /* true for 1, 3, 5, ... */
+IF COUNT <> 0 THEN ...     /* true unless zero */
+IF FLAGS AND 80H THEN ...  /* never true: write (FLAGS AND 80H) <> 0 */
+```
+
+Up to version 0.8.0 any value other than zero was true.
+
+---
+
+## CP/M programs
+
+Programs written for Intel's compilers under CP/M often look like this, and compile as they are:
+
+```plm
+100H:                                  /* where the program starts; --org overrides it */
+BDOS: PROCEDURE (FN, ARG); DECLARE FN BYTE, ARG ADDRESS; GO TO 5; END BDOS;
+CALL BDOS(9, .('HELLO, WORLD', 13, 10, '$'));
+CALL BDOS(0, 0);
+EOF
+```
+
+`GO TO` a number leaves for that address with the procedure's parameters in `C` and `E` (`BYTE`) or `BC` and `DE` (`ADDRESS`), as Intel's compiler passes them. The routine there returns to the caller of the procedure, with a result in `A` or `HL`.
 
 ---
 
@@ -299,7 +330,7 @@ Rough ordering, highest leverage first within each group.
 1. **Nested procedures.**
 2. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
 3. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-4. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
+4. **`DATA`, `(*)` sizes and `AT (.X)`**, and the other gaps listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
 5. **Remaining built-ins.** `DOUBLE`, shifts through carry and the CPU flags.
 6. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 

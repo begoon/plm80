@@ -81,6 +81,10 @@ The user supplies this shim; the compiler wires the call for them.
 - Reading or writing a `BYTE` or `ADDRESS` variable is a single instruction. Anything longer, such as `X = X + 1` on an `ADDRESS` or updating several variables together, can be interrupted half-way: put it between `DISABLE` and `ENABLE`.
 - External `AT` routines may not expect to be interrupted and called again; the compiler cannot check that.
 
+## `GO TO` an address
+
+`GO TO 5;` inside a procedure jumps to address 5. Before that it loads the procedure's parameters, with their current values, from their slots into the registers where Intel's compiler passes them: the first in `C` or `BC`, the second in `E` or `DE`. This makes the usual CP/M wrapper work. A procedure with more than two parameters can only `GO TO 0`, and an `INTERRUPT` procedure cannot jump to an address at all, because it would not return.
+
 ## `REENTRANT` procedures
 
 A `REENTRANT` procedure keeps its parameters and variables in the same static slots as any other. When a call might find the procedure already running, the caller pushes all of the procedure's slots, stores the arguments, makes the call, and pops the slots again, keeping the result in `A` or `HL`. That happens for calls inside a recursive cycle, and for calls made by anything an interrupt runs to a procedure that is also used outside it. Every other call, such as the first one from the main program, costs nothing extra.

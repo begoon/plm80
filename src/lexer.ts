@@ -21,6 +21,8 @@ export function tokenize(source: string): Token[] {
     while (i < source.length) {
         const c = source[i]!;
 
+        if (c === "\x1a") break;     // the end of a CP/M text file
+
         if (c === " " || c === "\t" || c === "\r" || c === "\n") {
             advance();
             continue;

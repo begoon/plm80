@@ -48,13 +48,26 @@ Correctness first, then speed and size. Ticked items are done.
 - [x] `INTERRUPT n` procedures, `ENABLE`, `DISABLE`, `HALT`
 - [x] `STRUCTURE`, address of elements and members, sizes before the type
 
-## 6. Later
+## 6. Original Intel and CP/M sources
+
+Measured on 184 Rosetta Code programs; 108 compile, and all that finish and
+have a published output print it, apart from three that depend on addresses, on
+a disk, or on memory past the end of an array.
+
+- [x] `DECLARE A ..., B ...;`, characters as numbers, `100H:`, `EOF`, `GO TO 5`
+- [x] `:=` inside expressions, `.('text', 0)` and `.'text'`
+- [x] `IF` and `DO WHILE` test the lowest bit
+- [ ] `DATA`, `(*)` sizes, `AT (.X)`, addresses in `INITIAL`, `MEMORY`, `DOUBLE`, `LABEL`
+- [ ] `DECLARE` inside `DO`, modules (`NAME: DO; ... END;`), nested procedures
+- [ ] `$` control lines, `$INCLUDE`, `PUBLIC` / `EXTERNAL`
+- [ ] `STACKPTR`, `PLUS` / `MINUS`, CPU flags; `WORD` is not a reserved word there
+
+## 7. Later
 
 - [x] Loop variables in registers, for inner and outer loops
 - [ ] Share static slots between procedures that are never active together
 
-## Open questions
+## Open question
 
 - Byte `+` / `-` widen when assigned to a word (`W = B1 + B2`); Intel PL/M-80
-  wraps at 8 bits.
-- `IF` tests for non-zero; Intel PL/M-80 tests the lowest bit.
+  wraps at 8 bits. No program tried so far depends on it.

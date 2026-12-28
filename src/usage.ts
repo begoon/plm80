@@ -1,4 +1,4 @@
-import { nodes, type Decl, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
+import { nodes, type AssignStmt, type CallStmt, type Decl, type EmbedExpr, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
 import { canReach, type Resolution, type Scope, type Sym } from "./sema.ts";
 
 /*  Which variables a piece of the program reads and writes, including
@@ -18,6 +18,8 @@ export class Usage {
     private readonly usedIn = new Map<Decl, Scope>();
     private readonly outlives = new Set<Decl>();    // see isCounterOnly
     private readonly byProc = new Map<Proc, Set<Decl>>();
+    // Assigned by := in the arguments of a call that saves BC before them.
+    private readonly pinned = new Set<Decl>();
     // Used both by interrupts and by the code they interrupt.
     readonly shared = new Set<Decl>();
 
@@ -27,14 +29,33 @@ export class Usage {
             const decl = this.declOf(res.symOf.get(node as LValue & Node));
             if (decl) this.addressed.add(decl);
         }
+        this.findPinned(program.items, res.global);
+        for (const [proc, scope] of res.scopeOf) this.findPinned(proc.body, scope);
         this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
         for (const [proc, scope] of res.scopeOf) this.findCounters(proc.body, scope);
         for (const [proc, scope] of res.scopeOf) this.byProc.set(proc, this.direct(proc.body, scope).touched);
         this.findShared(program);
+        // Parameters are read once more when they are passed on.
+        for (const proc of res.leaves) {
+            for (const it of proc.body) if (it.kind === "decl" && proc.params.includes(it.name)) this.outlives.add(it);
+        }
         // A variable outside a procedure that calls itself is seen by every
         // activation, so the end of a loop in one does not end its use.
         for (const [proc, decls] of this.byProc) {
             if (proc.reentrant) for (const d of decls) if (!proc.body.includes(d)) this.outlives.add(d);
+        }
+    }
+
+    private findPinned(items: Item[], scope: Scope): void {
+        for (const node of nodes(items)) {
+            if (node.kind !== "call") continue;
+            const call = node as CallStmt, callee = scope.lookup(call.name);
+            if (callee?.kind === "proc" && !callee.proc.regs && !callee.proc.reentrant) continue;
+            for (const e of nodes(call.args)) {
+                if (e.kind !== "embed") continue;
+                const decl = this.declOf(this.res.symOf.get((e as EmbedExpr).target));
+                if (decl) this.pinned.add(decl);
+            }
         }
     }
 
@@ -53,7 +74,8 @@ export class Usage {
     // back of the code using it: not at a fixed address, not pointed at, not
     // shared with an interrupt.
     isPrivate(d: Decl): boolean {
-        return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d);
+        return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d) &&
+            !this.pinned.has(d);
     }
 
     // Is it used only inside DO loops that count with it?  Then its value does
@@ -101,7 +123,7 @@ export class Usage {
     // Can `from` get to `to` through an external routine?  Such a routine may
     // call any procedure whose address is taken.
     private callsBack(from: Proc, to: Proc): boolean {
-        const external = [...this.byProc.keys()].some((p) => p.at !== undefined && canReach(this.res, from, p));
+        const external = [...this.byProc.keys()].some((p) => (p.at !== undefined || this.res.leaves.has(p)) && canReach(this.res, from, p));
         return external && [...this.res.addressTaken].some((p) => canReach(this.res, p, to));
     }
 
@@ -119,8 +141,9 @@ export class Usage {
                 touch(scope.lookup(s.var));
                 const counter = this.declOf(scope.lookup(s.var));
                 if (counter) written.add(counter);
-            } else if (s.kind === "assign") {
-                for (const t of s.targets) {
+            } else if (s.kind === "assign" || node.kind === "embed") {
+                const { targets, target } = node as { targets?: AssignStmt["targets"]; target?: EmbedExpr["target"] };
+                for (const t of targets ?? [target!]) {
                     const decl = this.declOf(this.res.symOf.get(t));
                     if (decl) written.add(decl);
                 }

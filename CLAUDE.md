@@ -56,15 +56,23 @@ Sema enforces register width matches param type; `REGS` without `AT` is a parse 
 
 **Supported:** `DECLARE` (scalar + `(n)` arrays for BYTE/WORD/ADDRESS, `INITIAL` with numbers or strings for byte arrays, multi-name `DECLARE (A, B, ...) TYPE;`, `AT (addr)`, `LITERALLY` via token-stream preprocess, `BASED ptr`, `STRUCTURE` and arrays of them, array size before or after the type), `PROCEDURE`/`END` (with params, return type, `AT`, `REGS`, and body `DECLARE`s for param types), assignment (single + multi-target, scalar + indexed LHS), `IF/THEN/ELSE`, `DO...END`, `DO WHILE`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL` with args, `RETURN` with value, labels + `GO TO` / `GOTO`, `.` address-of, `PROCEDURE INTERRUPT n`, `REENTRANT`, `ENABLE`, `DISABLE`, `HALT`.
 
+Conditions test bit 0 only (`condJump`), as Intel does; comparisons give 0FFh or 0.
+
+Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` (`res.leaves`; `passParams` loads BC/DE from the slots first).
+
+Expressions with side effects: `:=` is an `embed` node. `hasCall(e)` without a target is true for it, `assigns(e)` finds it. Order is left to right, indexes on the left of an assignment first (`addressesFirst`). A `push b` / `pop b` pair must not enclose the evaluation of an `embed` whose target is in BC: `emitCall` pushes after the arguments, and `Usage.pinned` covers the calls that cannot.
+
+Strings of one or two characters are numbers in the parser (`charValue`), except alone in `INITIAL (...)` or `.(...)`, which use `constantList`.
+
 Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
 
 Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`. Predeclared but not reserved (a declaration wins): `LENGTH` / `LAST` / `SIZE` (folded, `res.constOf`), `DEC(a + b)`, `CALL MOVE`, `CALL TIME`, `INPUT(n)`, `OUTPUT(n) = x` (`res.predeclared`).
 
-**Codegen gaps raising `CodegenError`:** string expressions (except as INITIAL values for byte arrays).
+**Codegen gaps raising `CodegenError`:** strings longer than two characters used as numbers.
 
 `*` `/` `MOD` are supported for both BYTE and WORD via runtime helpers in `src/runtime.ts` (`rt_mul8`, `rt_div8`, `rt_mod8`, `rt_mul16`, `rt_div16`, `rt_mod16`). The codegen tracks which helpers are referenced and appends only those to the output, after the user procs and before the data section. Helpers follow the same ABI as user procs: byte ops take A=lhs, B=rhs and return result in A; word ops take HL=lhs, DE=rhs and return result in HL.
 
-**Rejected outright (for v0):** nested procedures, nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
+**Rejected outright (for v0):** `DECLARE` inside `DO` (it was once ignored silently, so keep the error until block scopes exist), nested procedures, nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
 
 Adding a feature typically touches: lexer (if a new keyword), `ast.ts` (if a new node shape), parser, sema (resolution/typing), codegen (emission), and a test per stage.
 

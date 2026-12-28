@@ -12,6 +12,7 @@ type Width = 8 | 16;
 type Node = { text: string; width: Width; eval(want: Width): number };
 
 let divByZero = false;
+let embeds = false;     // generate assignments inside expressions
 
 const mask = (v: number, w: Width): number => v & (w === 8 ? 0xff : 0xffff);
 
@@ -65,6 +66,30 @@ function gen(rand: (n: number) => number, depth: number): Node {
         }
     };
     if (depth === 0) return leaf();
+    if (embeds && rand(12) === 0) {
+        const wide = rand(2) === 1, v = gen(rand, depth - 1);
+        const b = pick(["X", "Y", "Z"] as const), w = pick(["U", "V", "W"] as const);
+        if (rand(3) === 0) {
+            const text = /^\d+$/.test(v.text) ? `(0 + ${v.text})` : v.text, i = pick(["X", "Y", "Z"] as const), width: Width = v.width;
+            return {
+                text: `(BA(${i} AND 7) := ${text})`, width,
+                eval: (want) => {
+                    const to = BYTES[i] & 7, value = v.eval(width === 16 ? 16 : want);
+                    BA[to] = mask(value, 8);
+                    return mask(value, want);
+                },
+            };
+        }
+        const text = /^\d+$/.test(v.text) ? `(0 + ${v.text})` : v.text, width: Width = wide || v.width === 16 ? 16 : 8;
+        return {
+            text: `(${wide ? w : b} := ${text})`, width,
+            eval: (want) => {
+                const value = v.eval(width === 16 ? 16 : want);
+                if (wide) WORDS[w] = value; else BYTES[b] = mask(value, 8);
+                return mask(value, want);
+            },
+        };
+    }
     const kind = rand(14);
     if (kind === 0) return leaf();
     if (kind === 13) {
@@ -206,7 +231,7 @@ test(`${CASES} random expressions match the reference evaluator`, () => {
         if (!isSafe(e)) continue;
         checked++;
         const got = run();
-        const want = { word: want16, byte: want8, wordElement: want16, byteElement: want8, branch: want8 ? 1 : 2, loop: want8 ? 1 : 0 };
+        const want = { word: want16, byte: want8, wordElement: want16, byteElement: want8, branch: want8 & 1 ? 1 : 2, loop: want8 & 1 };
         const where = `case ${n}: ${e.text} with ${JSON.stringify({ ...BYTES, ...WORDS })}`;
         expect([where, got]).toEqual([where, want]);
     }
@@ -258,7 +283,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         return {
             text: `${ptr}(${i} AND 3).${m}${m === "N" ? `(${j === 1 ? "I" : j})` : ""} = ${e.text};`,
             run: () => {
-                const v = e.eval(m === "W" ? 16 : 8), s = ST[BYTES[i] & 3]!;
+                const s = ST[BYTES[i] & 3]!, v = e.eval(m === "W" ? 16 : 8);
                 if (m === "N") s.N[j] = v; else s[m] = v;
             },
         };
@@ -284,7 +309,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             const at = (): number => (i === 3 ? 3 : BYTES[i as "X"]) & 7;
             return {
                 text: `${wide ? "WA" : "BA"}(${i} AND 7) = ${e.text};`,
-                run: () => { const v = e.eval(wide ? 16 : 8); if (wide) WA[at()] = v; else BA[at()] = v; },
+                run: () => { const to = at(), v = e.eval(wide ? 16 : 8); if (wide) WA[to] = v; else BA[to] = v; },
             };
         }
         case 4: {
@@ -302,7 +327,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             const c = value(), yes = block(3), no = rand(2) === 1 ? block(3) : null;
             return {
                 text: `IF ${c.text} THEN ${yes.text}${no ? ` ELSE ${no.text}` : ""}`,
-                run: () => { if (c.eval(8) !== 0) yes.run(); else no?.run(); },
+                run: () => { if (c.eval(8) & 1) yes.run(); else no?.run(); },
             };
         }
         case 8: {
@@ -361,7 +386,8 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             return {
                 text: `${k} = 0; DO WHILE (${k} < ${n}) AND (${c.text} <> 0); ${k} = ${k} + 1; ${steps.map((s) => s.text).join(" ")} END;`,
                 run: () => {
-                    for (let i = 0; i < n && c.eval(c.width) !== 0; i++) steps.forEach((s) => s.run());
+                    // AND always evaluates both sides.
+                    for (let i = 0; c.eval(c.width) !== 0 && i < n; i++) steps.forEach((s) => s.run());
                 },
             };
         }
@@ -379,7 +405,9 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         WA.splice(0, 8, ...wa);
         ST.splice(0, 4, ...structuredClone(st));
         readAfter = rand(2) === 0;
+        embeds = rand(2) === 0;
         const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
+        embeds = false;
         const text = body.map((s) => s.text).join("\n");
         const src = `
             DECLARE OUT ADDRESS(6) AT (0E000H); DECLARE BOUT BYTE(8) AT (0E010H); DECLARE WOUT ADDRESS(8) AT (0E020H);

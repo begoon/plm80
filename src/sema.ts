@@ -53,6 +53,8 @@ export type Resolution = {
     memberOf: Map<MemberRef, Member>;
     // The pointer behind each BASED variable.
     baseOf: Map<Decl, Sym>;
+    // Procedures that jump to an absolute address, passing their parameters on.
+    leaves: Set<Proc>;
     // Procedures whose address is taken; they may be called from anywhere.
     addressTaken: Set<Proc>;
     // Procedures that may run inside an interrupt, and those that may run
@@ -91,6 +93,7 @@ export function analyze(program: Program): Resolution {
         predeclared: new Map(),
         constOf: new Map(),
         baseOf: new Map(),
+        leaves: new Set(),
         memberOf: new Map(),
     };
     const a = new Analyzer(res);
@@ -233,6 +236,8 @@ class Analyzer {
     private hoistLabels(s: Item, scope: Scope): void {
         switch (s.kind) {
             case "label": this.defineLabel(s.name, s.pos, scope); return;
+            case "decl":
+                throw new SemaError(`DECLARE of '${s.name}' inside DO is not supported yet; move it to the enclosing procedure`, s.pos);
             case "if":
                 this.hoistLabels(s.then, scope);
                 if (s.else) this.hoistLabels(s.else, scope);
@@ -281,7 +286,7 @@ class Analyzer {
             if (item.kind === "proc") {
                 throw new SemaError(`nested procedures not supported in v0`, item.pos);
             }
-            this.hoistLabels(item, procScope);
+            if (item.kind !== "decl") this.hoistLabels(item, procScope);
         }
 
         const sig: ProcSig = proc.returnType
@@ -435,6 +440,18 @@ class Analyzer {
                 }
                 return;
             case "goto": {
+                if (s.address !== undefined) {
+                    if (enclosingProc?.interrupt !== undefined) {
+                        throw new SemaError(`an INTERRUPT procedure cannot jump to an address; it would never return`, s.pos);
+                    }
+                    if (enclosingProc && s.address !== 0 && enclosingProc.params.length > 2) {
+                        throw new SemaError(
+                            `GO TO ${s.label} passes on the parameters of '${enclosingProc.name}' in BC and DE; there can be only two`, s.pos,
+                        );
+                    }
+                    if (enclosingProc) this.res.leaves.add(enclosingProc);
+                    return;
+                }
                 const sym = scope.lookup(s.label);
                 if (!sym || sym.kind !== "label") {
                     throw new SemaError(`undefined label '${s.label}'`, s.pos);
@@ -445,33 +462,38 @@ class Analyzer {
     }
 
     private checkAssign(s: AssignStmt, scope: Scope): void {
-        for (const t of s.targets) {
-            const sym = scope.lookup(t.name);
-            if (!sym && t.name === "OUTPUT" && t.kind === "index") {
-                this.typeExpr(t.index, scope);
-                this.res.predeclared.set(t, "OUTPUT");
-                continue;
+        for (const t of s.targets) this.checkTarget(t, scope);
+        this.typeExpr(s.value, scope);
+    }
+
+    // Resolves the left side of an assignment; null for a port.
+    private checkTarget(t: LValue, scope: Scope): ScalarKind | null {
+        const sym = scope.lookup(t.name);
+        if (!sym && t.name === "OUTPUT" && t.kind === "index") {
+            this.typeExpr(t.index, scope);
+            this.res.predeclared.set(t, "OUTPUT");
+            return null;
+        }
+        if (!sym) throw new SemaError(`undefined variable '${t.name}'`, t.pos);
+        if (sym.kind === "proc") throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
+        if (sym.kind === "label") throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
+        this.res.symOf.set(t, sym);
+        if (t.kind === "member") {
+            return this.typeMember(t, scope, false);
+        } else if (sym.decl.type.kind === "struct") {
+            throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
+        } else if (t.kind === "index") {
+            if (!hasElements(sym.decl)) {
+                throw new SemaError(`'${t.name}' is not an array`, t.pos);
             }
-            if (!sym) throw new SemaError(`undefined variable '${t.name}'`, t.pos);
-            if (sym.kind === "proc") throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
-            if (sym.kind === "label") throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
-            this.res.symOf.set(t, sym);
-            if (t.kind === "member") {
-                this.typeMember(t, scope, false);
-            } else if (sym.decl.type.kind === "struct") {
-                throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
-            } else if (t.kind === "index") {
-                if (sym.decl.type.kind !== "array") {
-                    throw new SemaError(`'${t.name}' is not an array`, t.pos);
-                }
-                this.typeExpr(t.index, scope);
-            } else {
-                if (sym.decl.type.kind === "array") {
-                    throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
-                }
+            this.typeExpr(t.index, scope);
+        } else {
+            if (sym.decl.type.kind === "array") {
+                throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
             }
         }
-        this.typeExpr(s.value, scope);
+        const { type } = sym.decl;
+        return type.kind === "array" ? type.element : type.kind;
     }
 
     // Resolves NAME(i).MEMBER(j).  An address may leave out the last index.
@@ -584,9 +606,9 @@ class Analyzer {
                     throw new SemaError(`'${e.name}' is not indexable`, e.pos);
                 }
                 this.res.symOf.set(e, sym);
-                if (sym.decl.type.kind !== "array") throw new SemaError(`'${e.name}' is not an array`, e.pos);
+                if (!hasElements(sym.decl)) throw new SemaError(`'${e.name}' is not an array`, e.pos);
                 this.typeExpr(e.index, scope);
-                return { kind: sym.decl.type.element };
+                return { kind: elementOf(sym.decl.type) };
             }
             case "call": {
                 const sym = scope.lookup(e.name);
@@ -595,14 +617,14 @@ class Analyzer {
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
                 this.res.symOf.set(e, sym);
                 if (sym.kind === "var" || sym.kind === "param") {
-                    if (sym.decl.type.kind !== "array") {
+                    if (!hasElements(sym.decl)) {
                         throw new SemaError(`'${e.name}' is not indexable`, e.pos);
                     }
                     if (e.args.length !== 1) {
                         throw new SemaError(`array '${e.name}' requires a single index`, e.pos);
                     }
                     this.typeExpr(e.args[0]!, scope);
-                    return { kind: sym.decl.type.element };
+                    return { kind: elementOf(sym.decl.type) };
                 }
                 if (sym.kind !== "proc") {
                     throw new SemaError(`'${e.name}' is not callable`, e.pos);
@@ -645,13 +667,22 @@ class Analyzer {
                 if (t?.kind === "member") this.typeMember(t, scope, true);
                 else if (t?.kind === "index") {
                     const type = sym.kind === "proc" ? undefined : sym.decl.type;
-                    if (type?.kind !== "array" && !(type?.kind === "struct" && type.count !== undefined)) {
+                    if (sym.kind === "proc" || !(hasElements(sym.decl) || (type?.kind === "struct" && type.count !== undefined))) {
                         throw new SemaError(`'${e.name}' is not an array`, e.pos);
                     }
                     this.res.symOf.set(t, sym);
                     this.typeExpr(t.index, scope);
                 }
                 return { kind: "address" };
+            }
+            case "list":
+                for (const v of e.values) this.typeExpr(v, scope);
+                return { kind: "address" };
+            case "embed": {
+                // The value on the right, in at least the size of the target.
+                const target = this.checkTarget(e.target, scope);
+                if (target === null) throw new SemaError(`cannot use := with OUTPUT`, e.pos);
+                return promote({ kind: target }, this.typeExpr(e.value, scope), e.pos);
             }
             case "un":
                 return this.typeExpr(e.arg, scope);
@@ -685,6 +716,16 @@ export function canReach(res: Resolution, from: Proc, to: Proc, seen = new Set<P
         if (canReach(res, next, to, seen)) return true;
     }
     return false;
+}
+
+// Can it be indexed without naming a member?  A BASED scalar can too: it is
+// the first of however many follow it in memory.
+function hasElements(d: Decl): boolean {
+    return d.type.kind === "array" || (d.type.kind !== "struct" && d.based !== undefined);
+}
+function elementOf(t: PlmType): ScalarKind {
+    if (t.kind === "struct") throw new Error("internal: a structure has no element type");
+    return t.kind === "array" ? t.element : t.kind;
 }
 
 function extentOf(t: PlmType): { count: number | null; unit: number } {

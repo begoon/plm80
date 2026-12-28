@@ -62,10 +62,25 @@ class Parser {
     program(): Program {
         const pos = this.at().pos;
         const items: Item[] = [];
-        while (!this.eof()) {
-            this.collectItem(items);
+        let origin: number | undefined;
+        while (!this.eof() && !this.atEndMark()) {
+            const t = this.at();
+            if (t.kind === "number" && this.isPunct(":", 1)) {
+                if (origin !== undefined || items.some((it) => it.kind !== "decl")) {
+                    throw new ParseError(`the origin '${t.text}:' must come before the first procedure and statement`, t.pos);
+                }
+                origin = this.numValue(t);
+                this.i += 2;
+            } else this.collectItem(items);
         }
-        return { kind: "program", items, pos };
+        return { kind: "program", items, pos, ...(origin !== undefined ? { origin } : {}) };
+    }
+
+    // EOF closes a program, unless it is the name of something.
+    private atEndMark(): boolean {
+        const next = this.peek(1);
+        return this.at().kind === "ident" && this.at().text === "EOF" &&
+            !(next.kind === "punct" && [":", "=", ",", "(", "."].includes(next.text));
     }
 
     private collectItem(out: Item[]): void {
@@ -180,31 +195,30 @@ class Parser {
 
     private declarations(out: Item[]): void {
         const kw = this.eatKw("DECLARE");
-        const names: { name: string; pos: Pos }[] = [];
+        this.declaration(out, kw);
+        while (this.isPunct(",")) { this.eatPunct(","); this.declaration(out, kw); }
+        this.eatPunct(";");
+    }
+
+    // NAME or NAME BASED POINTER
+    private declaredName(): { name: string; based?: string; pos: Pos } {
+        const { text, pos } = this.eatIdent();
+        if (!this.isKw("BASED")) return { name: text, pos };
+        this.eatKw("BASED");
+        return { name: text, based: this.eatIdent().text, pos };
+    }
+
+    // One element of a DECLARE: a name, or a list of them, and its attributes.
+    private declaration(out: Item[], kw: Token): void {
+        const names: ReturnType<Parser["declaredName"]>[] = [];
         if (this.isPunct("(")) {
             this.eatPunct("(");
-            const first = this.eatIdent();
-            names.push({ name: first.text, pos: first.pos });
-            while (this.isPunct(",")) {
-                this.eatPunct(",");
-                const nx = this.eatIdent();
-                names.push({ name: nx.text, pos: nx.pos });
-            }
+            names.push(this.declaredName());
+            while (this.isPunct(",")) { this.eatPunct(","); names.push(this.declaredName()); }
             this.eatPunct(")");
-        } else {
-            const first = this.eatIdent();
-            names.push({ name: first.text, pos: first.pos });
-        }
-        let based: string | undefined;
-        if (this.isKw("BASED")) {
-            this.eatKw("BASED");
-            based = this.eatIdent().text;
-            if (names.length > 1) {
-                throw new ParseError(`BASED not allowed with multi-name DECLARE; declare names separately`, kw.pos);
-            }
-        }
+        } else names.push(this.declaredName());
         const type = this.typeSpec(this.dimension());
-        if (based !== undefined && (this.isKw("AT") || this.isKw("INITIAL"))) {
+        if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL"))) {
             throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
         }
         let initial: Expr[] | undefined;
@@ -222,26 +236,38 @@ class Parser {
         if (this.isKw("INITIAL")) {
             if (at !== undefined) throw new ParseError(`INITIAL cannot combine with AT`, kw.pos);
             this.eatKw("INITIAL");
-            this.eatPunct("(");
-            initial = [this.expression()];
-            while (this.isPunct(",")) { this.eatPunct(","); initial.push(this.expression()); }
-            this.eatPunct(")");
-            if (names.length > 1) {
-                throw new ParseError(
-                    `INITIAL not allowed with multi-name DECLARE; declare names separately`,
-                    kw.pos,
-                );
+            initial = this.constantList();
+            // Several names take one value each, in order.
+            if (names.length > 1 && (type.kind === "array" || type.kind === "struct" || initial.some((e) => e.kind === "str" && e.value.length > 1))) {
+                throw new ParseError(`INITIAL with several names is only for scalars; declare names separately`, kw.pos);
             }
+            const room = type.kind === "array" || type.kind === "struct" ? Infinity : names.length;
+            if (initial.length > room) throw new ParseError(`too many INITIAL values: ${initial.length} for ${room}`, kw.pos);
         }
-        this.eatPunct(";");
 
-        for (const n of names) {
+        for (const [i, n] of names.entries()) {
             const base: Decl = { kind: "decl", name: n.name, type, pos: n.pos };
-            if (initial) base.initial = initial;
+            const values = names.length > 1 ? initial?.slice(i, i + 1) : initial;
+            if (values && values.length > 0) base.initial = values;
             if (at !== undefined) base.at = at;
-            if (based !== undefined) base.based = based;
+            if (n.based !== undefined) base.based = n.based;
             out.push(base);
         }
+    }
+
+    // (value, 'text', ...): a string on its own stands for all its characters.
+    private constantList(): Expr[] {
+        const values: Expr[] = [];
+        do {
+            this.eatPunct(values.length === 0 ? "(" : ",");
+            const t = this.at();
+            if (t.kind === "string" && (this.isPunct(",", 1) || this.isPunct(")", 1))) {
+                this.i++;
+                values.push({ kind: "str", value: t.text, pos: t.pos });
+            } else values.push(this.expression());
+        } while (this.isPunct(","));
+        this.eatPunct(")");
+        return values;
     }
 
     private isBuiltin(name: string): boolean {
@@ -457,9 +483,12 @@ class Parser {
         const kw = this.at();
         if (this.isKw("GO")) { this.eatKw("GO"); this.eatKw("TO"); }
         else this.eatKw("GOTO");
-        const label = this.eatIdent();
+        const to = this.at();
+        const address = to.kind === "number" ? this.numValue(to) : undefined;
+        if (address === undefined) this.eatIdent();
+        else this.i++;
         this.eatPunct(";");
-        return { kind: "goto", label: label.text, pos: kw.pos };
+        return { kind: "goto", label: to.text, pos: kw.pos, ...(address !== undefined ? { address } : {}) };
     }
 
     private assignStmt(): Stmt {
@@ -501,7 +530,27 @@ class Parser {
         };
     }
 
-    expression(): Expr { return this.orExpr(); }
+    expression(): Expr {
+        const e = this.orExpr();
+        if (!this.isPunct(":=")) return e;
+        const { pos } = this.eatPunct(":=");
+        return { kind: "embed", target: this.asTarget(e, pos), value: this.expression(), pos };
+    }
+
+    // An expression that turned out to be the left side of an assignment.
+    private asTarget(e: Expr, pos: Pos): LValue {
+        if (e.kind === "ref" || e.kind === "index" || e.kind === "member") return e;
+        if (e.kind === "call" && e.args.length === 1) return { kind: "index", name: e.name, index: e.args[0]!, pos: e.pos };
+        throw new ParseError(`expected a variable before ':='`, pos);
+    }
+
+    // A string of one or two characters is a number, the first in the high byte.
+    private charValue(t: Token): Expr {
+        if (t.text.length === 0 || t.text.length > 2) return { kind: "str", value: t.text, pos: t.pos };
+        const codes = [...t.text].map((c) => c.charCodeAt(0));
+        if (codes.some((c) => c > 0xff)) throw new ParseError(`'${t.text}' has no 8-bit character code`, t.pos);
+        return { kind: "num", value: codes.reduce((n, c) => n << 8 | c), pos: t.pos };
+    }
 
     private orExpr(): Expr {
         let lhs = this.andExpr();
@@ -593,10 +642,16 @@ class Parser {
     private primary(): Expr {
         const t = this.at();
         if (t.kind === "number") { this.i++; return { kind: "num", value: this.numValue(t), pos: t.pos }; }
-        if (t.kind === "string") { this.i++; return { kind: "str", value: t.text, pos: t.pos }; }
+        if (t.kind === "string") { this.i++; return this.charValue(t); }
         if (this.isPunct(".")) {
             const dot = this.at();
             this.eatPunct(".");
+            if (this.isPunct("(")) return { kind: "list", values: this.constantList(), pos: dot.pos };
+            const text = this.at();
+            if (text.kind === "string") {
+                this.i++;
+                return { kind: "list", values: [{ kind: "str", value: text.text, pos: text.pos }], pos: dot.pos };
+            }
             const target = this.lvalue();
             return {
                 kind: "addrOf", name: target.name, pos: dot.pos,

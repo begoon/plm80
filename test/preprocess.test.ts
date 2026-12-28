@@ -53,3 +53,20 @@ test("LITERALLY integrates into full compile", () => {
     `);
     expect(out).toMatch(/mvi\s+a,\s+0Ah/);
 });
+
+test("LITERALLY among other elements of a DECLARE", () => {
+    const texts = (src: string) => pp(src).map((t) => t.text).join(" ").trim();
+    expect(texts("DECLARE A LITERALLY '1', B LITERALLY '2'; X = A + B;")).toBe("X = 1 + 2 ;");
+    expect(texts("DECLARE A LITERALLY '5', V(A) BYTE, B LITERALLY '2', W BYTE; X = B;")).toBe("DECLARE V ( 5 ) BYTE , W BYTE ; X = 2 ;");
+    expect(texts("DECLARE V BYTE, A LITERALLY '5'; X = A;")).toBe("DECLARE V BYTE ; X = 5 ;");
+});
+
+test("macros for DECLARE and LITERALLY", () => {
+    const out = pp("DECLARE LIT LITERALLY 'LITERALLY', DCL LIT 'DECLARE'; DCL N LIT '3', X BYTE; X = N;");
+    expect(out.map((t) => t.text).join(" ").trim()).toBe("DECLARE X BYTE ; X = 3 ;");
+});
+
+test("expanded tokens stand where the macro was used", () => {
+    const out = pp("DECLARE N LITERALLY '1 + 2';\n  X = N;");
+    expect(out.filter((t) => t.kind === "number").map((t) => [t.pos.line, t.pos.col])).toEqual([[2, 7], [2, 7]]);
+});

@@ -245,3 +245,19 @@ test("REENTRANT procedures", () => {
     expect(() => run(r("CALL R(PUT(.A) + 1);"))).toThrow(/cannot pass the address of 'A'/);
     expect(() => run(r("CALL R(.G); A = PUT(.X);"))).not.toThrow();
 });
+
+test("DECLARE inside DO is refused, not ignored", () => {
+    expect(() => run(`DECLARE I BYTE; DO; DECLARE I ADDRESS; I = 1; END;`)).toThrow(/1:29: DECLARE of 'I' inside DO is not supported yet/);
+    expect(() => run(`P: PROCEDURE; DECLARE A BYTE; IF A THEN DO; DECLARE B BYTE; END; END P;`)).toThrow(/DECLARE of 'B' inside DO/);
+});
+
+test("GO TO an address: where it cannot work", () => {
+    expect(() => run(`P: PROCEDURE INTERRUPT 1; GO TO 5; END P;`)).toThrow(/INTERRUPT procedure cannot jump to an address/);
+    expect(() => run(`P: PROCEDURE (A, B, C); DECLARE (A, B, C) BYTE; GO TO 5; END P;`)).toThrow(/there can be only two/);
+    run(`P: PROCEDURE (A, B, C); DECLARE (A, B, C) BYTE; GO TO 0; END P;`);
+});
+
+test("only arrays and BASED variables take an index", () => {
+    run(`DECLARE P ADDRESS, B BASED P BYTE; B(1) = B(2);`);
+    expect(() => run(`DECLARE B BYTE; B(1) = 2;`)).toThrow(/'B' is not an array/);
+});

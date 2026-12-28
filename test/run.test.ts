@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { compile } from "../src/compile.ts";
-import { runPlm } from "./sim.ts";
+import { runAsm, runPlm } from "./sim.ts";
 
 /*  Behavioural tests: compile, assemble, execute, look at the result.
     Programs store into R (word) or Q (byte), which live at fixed
@@ -679,5 +679,137 @@ describe("recursion", () => {
         let w = 0;
         for (let v = 1; v <= 200; v++) w = ((w + v) * 3 - w) & 0xffff;
         expect([r.word(R), r.interrupts > 200]).toEqual([w, true]);
+    });
+});
+
+describe("Intel syntax", () => {
+    // Enough of CP/M to print: a routine at 5 that reads C and DE, spoils every
+    // register, and stops the program for function 0.
+    const cpm = (src: string): string => {
+        const text = compile(src, { origin: 0x100, stack: 0xf000 }).replace(/\n\s+end\s*$/, "\n");
+        const r = runAsm(`    org 0\n    jmp start\n    org 5\n    jmp cpmbdos\n${text}
+            org 0F800h
+            cpmbdos: mov a, c\n ora a\n jz cpmhalt\n cpi 9\n jz cpmstr
+            mov a, e\n out 1
+            cpmret: lxi b, 0A55Ah\n lxi d, 5AA5h\n lxi h, 1234h\n mvi a, 34h\n ret
+            cpmhalt: hlt
+            cpmstr: ldax d\n cpi 24h\n jz cpmret\n out 1\n inx d\n jmp cpmstr\n end`);
+        return r.io.map((x) => String.fromCharCode(Number(x.split("= ")[1]))).join("");
+    };
+    const BDOS = "BDOS: PROCEDURE (F, A) BYTE; DECLARE F BYTE, A ADDRESS; GO TO 5; END BDOS;";
+
+    test("GO TO an address passes the parameters on in C and DE, and the result back", () => {
+        expect(cpm(`100H: ${BDOS} DECLARE X BYTE;
+            X = BDOS(2, 'A'); X = BDOS(9, .('B', 'CD', 45H, '$')); X = BDOS(9, .'F$');
+            IF X = 34H THEN X = BDOS(2, 'G'); X = BDOS(0, 0); X = BDOS(2, 'H'); EOF`)).toBe("ABCDEFG");
+    });
+
+    test("one parameter goes in BC, two words in BC and DE", () => {
+        const text = (params: string, type: string): string =>
+            compile(`P: PROCEDURE (${params}); DECLARE (${params}) ${type}; GO TO 0F809H; END P; ${params === "A" ? "CALL P(1)" : "CALL P(1, 2)"};`);
+        expect(text("A", "BYTE")).toMatch(/lda\s+p_a\s+mov\s+c, a\s+jmp\s+0F809h/);
+        expect(text("A, B", "ADDRESS")).toMatch(/lhld\s+p_b\s+xchg\s+lhld\s+p_a\s+mov\s+b, h\s+mov\s+c, l\s+jmp\s+0F809h/);
+    });
+
+    test("a parameter changed in a loop is passed on as it is", () => {
+        expect(cpm(`${BDOS} DECLARE X BYTE;
+            PUT: PROCEDURE (F, C) BYTE; DECLARE (F, C) BYTE; DO C = 'A' TO 'W'; X = C; X = X + C; X = X XOR C; END; GO TO 5; END PUT;
+            X = PUT(2, 'A');`)).toBe("X");
+    });
+
+    test("conditions look at the lowest bit only", () => {
+        const holds = (e: string): number => runPlm(`${VARS} X = 1; Y = 2; W = 101H; R = 0;
+            IF ${e} THEN R = 1; Q = 0; DO WHILE (${e}) AND (Q = 0); Q = 1; R = R + 2; END; IF NOT (${e}) THEN R = R + 4;`).word(R);
+        for (const e of ["X", "3", "W", "NOT Y", "X AND 3", "Y OR 1", "X XOR Y", "SHR(Y, 1)", "NOT X OR X", "(Y := 5)", "X = 1"]) expect([e, holds(e)]).toEqual([e, 3]);
+        for (const e of ["Y", "2", "NOT X", "X AND Y", "Y OR 4", "W AND 100H", "NOT X AND 0FFH", "(Y := 4)", "X = 2"]) expect([e, holds(e)]).toEqual([e, 4]);
+    });
+
+    test("AND and OR evaluate both sides", () => {
+        const r = runPlm(`${VARS} X, Y = 0; IF X AND (Y := 1) THEN Q = 1; IF NOT X OR (X := 4) THEN R = X * 10 + Y;`);
+        expect(r.word(R)).toBe(41);
+    });
+
+    test("an assignment inside an expression", () => {
+        const r = runPlm(`${VARS} DECLARE A(4) BYTE;
+            X = 3; W = (Y := X + 1) * 10 + Y;
+            V = (A(Y - 2) := 300H + 7);
+            R = W + V + A(2); Q = (X := 200) + (Y := 100);`);
+        expect(r.word(R)).toBe(44 + 0x307 + 7);
+        expect(r.byte(Q)).toBe(44);
+    });
+
+    test("the left side's index comes before the value", () => {
+        const r = runPlm(`${VARS} DECLARE A(4) BYTE INITIAL (1, 2, 3, 4), T(3) ADDRESS;
+            X = 3; DO WHILE X > 0; A(X) = A(X := X - 1); END;
+            Y = 0; T(Y) = (Y := Y + 1) + 500; T(Y := Y + 1) = Y;
+            R = A(1) * 100 + A(2) * 10 + A(3); Q = LOW(T(0) - 500) * 10 + T(2);`);
+        expect(r.word(R)).toBe(123);
+        expect(r.byte(Q)).toBe(12);
+    });
+
+    test("comparisons evaluate their sides from left to right", () => {
+        for (const type of ["BYTE", "ADDRESS"]) {
+            const r = runPlm(`${VARS} DECLARE (A, B) ${type}; R = 0;
+                A = 5; IF (A := 3) > A THEN R = R + 1; A = 5; IF A > (A := 3) THEN R = R + 2;
+                A = 5; IF (A := 3) <= A THEN R = R + 4; A = 5; IF A <= (A := 3) THEN R = R + 8;`);
+            expect([type, r.word(R)]).toEqual([type, 6]);
+        }
+    });
+
+    test("an argument may assign a variable the loop keeps in a register", () => {
+        const use = "ADD3: PROCEDURE (A, B) ADDRESS @; DECLARE (A, B) ADDRESS; DECLARE T(20) BYTE; IF A = 0 THEN RETURN B; RETURN A + B; END ADD3;";
+        for (const kind of ["", "REENTRANT"]) {
+            const r = runPlm(`${VARS} ${use.replace("@", kind)}
+                RUN: PROCEDURE; DECLARE (I, S) ADDRESS; I, S = 0;
+                    DO WHILE I < 10; S = ADD3((I := I + 1), S) + I; END; R = S; END RUN;
+                CALL RUN;`);
+            expect([kind, r.word(R)]).toEqual([kind, 110]);
+        }
+    });
+
+    test("MOVE arguments may assign it too, and so may either side of a sum", () => {
+        const r = runPlm(`${VARS} DECLARE A(5) BYTE INITIAL (1, 2, 3, 4, 5), B(5) BYTE, (I, S) ADDRESS;
+            I, S = 0; DO WHILE I < 4; CALL MOVE(1, .A(I), .B(I := I + 1)); S = S + I + I + I; END;
+            Q = B(1) + B(4); R = S;
+            W = 0; R = R * 1000; DO WHILE W < 10; R = R + (W + (W := W + 1)); END;`);
+        expect(r.byte(Q)).toBe(5);
+        expect(r.word(R)).toBe(30100);
+    });
+
+    test("DO WHILE with an even constant never runs", () => {
+        expect(runPlm(`${VARS} R = 7; DO WHILE 2; R = 8; END;`, 10_000).word(R)).toBe(7);
+    });
+
+    test("saving a large frame leaves the interrupted loop's register alone", () => {
+        for (const n of [20, 255, 256, 257, 300]) {
+            const r = runPlm(`${VARS} DECLARE DONE BYTE, Z ADDRESS;
+                P: PROCEDURE (N) ADDRESS REENTRANT; DECLARE N BYTE; DECLARE T(${n}) BYTE; T(3) = N; RETURN T(3) + 100; END P;
+                TICK: PROCEDURE INTERRUPT 7; DECLARE I BYTE; DECLARE S ADDRESS; S = 0;
+                    DO I = 1 TO 5; S = S + P(I) + I; END; R = S; DONE = DONE + 1; END TICK;
+                DONE = 0; ENABLE; DO WHILE DONE < 3; Z = P(1); END;`, 5_000_000, { n: 7, gap: () => 500 });
+            expect([n, r.word(R)]).toEqual([n, 530]);
+        }
+    });
+
+    test("characters are numbers", () => {
+        const r = runPlm(`${VARS} DECLARE (A, B, C) BYTE INITIAL ('X', 2), D ADDRESS INITIAL ('AB');
+            C = '0' + B; W = 'AB'; R = W - D + A; Q = C;`);
+        expect(r.word(R)).toBe(0x58);
+        expect(r.byte(Q)).toBe(0x32);
+    });
+
+    test("constant lists hold bytes, words, text and addresses", () => {
+        const r = runPlm(`${VARS} DECLARE P ADDRESS, B BASED P BYTE, T BASED P ADDRESS;
+            P = .(1, 'It''s "x"', 1000, .X, '');
+            X = 77; Q = B(0) + B(3) + B(6); P = P + 9; R = T(0); P = T(1); NEXT = B(0);`);
+        expect(r.byte(Q)).toBe(1 + 0x27 + 0x22);
+        expect(r.word(R)).toBe(1000);
+        expect(r.byte(NEXT)).toBe(77);
+    });
+
+    test("several BASED variables in a list, used with an index", () => {
+        const r = runPlm(`${VARS} DECLARE (P, S) ADDRESS, A(4) BYTE INITIAL (1, 2, 3, 4), (B BASED P, C BASED S) BYTE;
+            P = .A; S = .A(2); B(1) = 9; R = A(1) * 100 + C(1) * 10 + C;`);
+        expect(r.word(R)).toBe(943);
     });
 });

@@ -14,7 +14,7 @@ export type Member = {
     offset: number;
 };
 
-export type Program = { kind: "program"; items: Item[]; pos: Pos };
+export type Program = { kind: "program"; items: Item[]; origin?: number; pos: Pos };
 export type Item = Decl | Proc | Stmt;
 
 export type Decl = {
@@ -74,7 +74,8 @@ export type IterStmt = {
 export type CaseStmt = { kind: "case"; selector: Expr; cases: Stmt[]; pos: Pos };
 export type CallStmt = { kind: "call"; name: string; args: Expr[]; pos: Pos };
 export type ReturnStmt = { kind: "return"; value?: Expr; pos: Pos };
-export type GotoStmt = { kind: "goto"; label: string; pos: Pos };
+// GO TO a label, or an absolute address, which leaves the program.
+export type GotoStmt = { kind: "goto"; label: string; address?: number; pos: Pos };
 export type LabelStmt = { kind: "label"; name: string; pos: Pos };
 export type CpuStmt = { kind: "cpu"; op: "enable" | "disable" | "halt"; pos: Pos };
 export type NullStmt = { kind: "null"; pos: Pos };
@@ -105,7 +106,13 @@ export type Expr =
     | MemberRef
     // `target` is present when more than a plain name follows the dot.
     | { kind: "addrOf"; name: string; target?: LValue; pos: Pos }
+    // .(1, 'text', ...) or .'text': the address of constants kept in memory.
+    | { kind: "list"; values: Expr[]; pos: Pos }
+    // TARGET := value, which also is a value.
+    | EmbedExpr
     | { kind: "builtin"; name: BuiltinName; args: Expr[]; pos: Pos };
+
+export type EmbedExpr = { kind: "embed"; target: LValue; value: Expr; pos: Pos };
 
 export type BuiltinName = "LOW" | "HIGH" | "SHR" | "SHL" | "ROR" | "ROL";
 

@@ -152,3 +152,19 @@ test("INTERRUPT procedures", () => {
     expect(() => proc("BYTE INTERRUPT 1")).toThrow(ParseError);
     expect(() => proc("INTERRUPT 1 AT (100H)")).toThrow(ParseError);
 });
+
+test("Intel program frame: origin, EOF and the end of a CP/M file", () => {
+    const program = (src: string) => parse(tokenize(src));
+    expect(program("100H: DECLARE A BYTE; A = 1; EOF").origin).toBe(0x100);
+    expect(program("DECLARE A BYTE; 100H: A = 1; EOF ignored").items).toHaveLength(2);
+    expect(program("DECLARE EOF BYTE; EOF = 1;").items).toHaveLength(2);
+    expect(program("DECLARE A BYTE; A = 1;\x1a\x1a garbage").items).toHaveLength(2);
+    expect(() => program("DECLARE A BYTE; A = 1; 100H: A = 2;")).toThrow(/1:24: the origin '100H:' must come before/);
+});
+
+test("errors around := and strings", () => {
+    const program = (src: string) => parse(tokenize(src));
+    expect(() => program("X = (A + 1 := 2);")).toThrow(/expected a variable before ':='/);
+    expect(() => program("X = 'Я';")).toThrow(/has no 8-bit character code/);
+    expect(() => program("DECLARE (A, B) BYTE INITIAL (1, 2, 3);")).toThrow(/too many INITIAL values: 3 for 2/);
+});

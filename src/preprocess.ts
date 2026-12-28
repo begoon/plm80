@@ -1,5 +1,5 @@
 import { tokenize } from "./lexer.ts";
-import type { Token } from "./token.ts";
+import type { Keyword, Token } from "./token.ts";
 
 /*  Expand PL/M-80 LITERALLY macros at the token level.
     A declaration of the form
@@ -7,50 +7,68 @@ import type { Token } from "./token.ts";
         DECLARE NAME LITERALLY 'replacement text';
 
     registers NAME -> tokens(replacement text) and is stripped from the
-    output stream.  Subsequent occurrences of NAME as an identifier are
-    replaced by the macro's tokens.  Nested macros are expanded
-    recursively; self-references are guarded to prevent infinite loops. */
+    output stream, also when it is one of several in a DECLARE.  Subsequent
+    occurrences of NAME as an identifier are replaced by the macro's tokens,
+    placed where the name stood.  Nested macros are expanded recursively;
+    self-references are guarded to prevent infinite loops.  A macro may stand
+    for DECLARE or LITERALLY itself.                                      */
 
 export function preprocess(tokens: Token[]): Token[] {
     const macros = new Map<string, Token[]>();
     const out: Token[] = [];
+    // The DECLARE being read.  `lead` is what to write before its next element,
+    // DECLARE or a comma, and is null in the middle of an element.
+    let inDeclare = false, lead: Token | null = null, written = 0, depth = 0;
 
-    let i = 0;
-    while (i < tokens.length) {
-        if (isLiterallyDecl(tokens, i)) {
-            const name = tokens[i + 1]!.text;
-            const body = tokens[i + 3]!.text;
-            const bodyTokens = tokenize(body);
-            bodyTokens.pop();
-            macros.set(name, bodyTokens);
-            i += 5;
+    for (let i = 0; i < tokens.length; i++) {
+        const expanded = expand(tokens[i]!, macros, new Set());
+        if (!inDeclare) {
+            const last = expanded.at(-1);
+            if (!isKw(last, "DECLARE")) { out.push(...expanded); continue; }
+            out.push(...expanded.slice(0, -1));
+            inDeclare = true; lead = last!; written = depth = 0;
             continue;
         }
-        for (const et of expand(tokens[i]!, macros, new Set())) out.push(et);
-        i++;
+        if (lead && tokens[i]!.kind === "ident" && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
+            const word = expand(tokens[i + 1]!, macros, new Set());
+            if (word.length === 1 && isKw(word[0], "LITERALLY")) {
+                const body = tokenize(tokens[i + 2]!.text);
+                body.pop();
+                macros.set(tokens[i]!.text, body);
+                i += 3;
+                if (tokens[i]!.text === ";") {
+                    if (written > 0) out.push(tokens[i]!);
+                    inDeclare = false;
+                }
+                continue;
+            }
+        }
+        if (lead) { out.push(lead); lead = null; written++; }
+        for (const t of expanded) {
+            if (t.kind === "punct" && t.text === "(") depth++;
+            if (t.kind === "punct" && t.text === ")") depth--;
+            if (inDeclare && depth === 0 && isEnd(t)) {
+                if (t.text === ",") { lead = t; continue; }
+                inDeclare = false;
+            }
+            if (lead) { out.push(lead); lead = null; written++; }
+            out.push(t);
+        }
     }
     return out;
 }
 
-function isLiterallyDecl(tokens: Token[], i: number): boolean {
-    return (
-        tokens[i]?.kind === "kw" && tokens[i]!.keyword === "DECLARE" &&
-        tokens[i + 1]?.kind === "ident" &&
-        tokens[i + 2]?.kind === "kw" && tokens[i + 2]!.keyword === "LITERALLY" &&
-        tokens[i + 3]?.kind === "string" &&
-        tokens[i + 4]?.kind === "punct" && tokens[i + 4]!.text === ";"
-    );
+function isKw(t: Token | undefined, keyword: Keyword): boolean {
+    return t?.kind === "kw" && t.keyword === keyword;
+}
+function isEnd(t: Token | undefined): boolean {
+    return t?.kind === "punct" && (t.text === "," || t.text === ";");
 }
 
 function expand(tok: Token, macros: Map<string, Token[]>, seen: Set<string>): Token[] {
     if (tok.kind !== "ident" || !macros.has(tok.text) || seen.has(tok.text)) {
         return [tok];
     }
-    const body = macros.get(tok.text)!;
-    const next = new Set(seen); next.add(tok.text);
-    const result: Token[] = [];
-    for (const bt of body) {
-        for (const et of expand(bt, macros, next)) result.push(et);
-    }
-    return result;
+    const next = new Set(seen).add(tok.text);
+    return macros.get(tok.text)!.flatMap((t) => expand({ ...t, pos: tok.pos }, macros, next));
 }
