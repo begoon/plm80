@@ -1,6 +1,6 @@
 import { where, type Pos } from "./token.ts";
 import {
-    isFrameVar, isLibrary, ownNodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type GotoStmt, type Item, type LabelStmt, type Linkage, type LValue, type Member,
+    isFrameVar, isLibrary, ownNodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type DoStmt, type Expr, type GotoStmt, type Item, type LabelStmt, type Linkage, type Links, type LValue, type Member,
     type MemberRef, type PlmType, type Proc, type Program, type Stmt,
 } from "./ast.ts";
 
@@ -44,6 +44,8 @@ export class Scope {
 
 export type Resolution = {
     global: Scope;
+    // Files of declarations next to the main program, each with its own names.
+    modules: Map<DoStmt, Scope>;
     scopeOf: Map<Proc, Scope>;
     // What names mean, also for the procedure of a CALL, the variable of an
     // iterative DO and the target of a GO TO.
@@ -114,6 +116,7 @@ export function analyze(program: Program): Resolution {
     outermost.define("MEMORY", { kind: "var", decl: memory, storage: "global" });
     const res: Resolution = {
         global: new Scope(outermost, "global"),
+        modules: new Map(),
         procs: [],
         declsOf: new Map([[null, []]]),
         memory,
@@ -140,7 +143,7 @@ export function analyze(program: Program): Resolution {
         labelTaken: false,
         memberOf: new Map(),
     };
-    const a = new Analyzer(res);
+    const a = new Analyzer(res, outermost, program.links);
     a.program(program);
     return res;
 }
@@ -150,11 +153,23 @@ class Analyzer {
     // ENABLE and HALT statements, by the procedure they are in.
     private readonly enabling = new Map<Proc | null, CpuStmt>();
 
-    constructor(private readonly res: Resolution) {}
+    // What PUBLIC declarations mean, and EXTERNAL ones waiting for that.
+    private readonly publics = new Map<Item, Sym>();
+    private waiting: { item: Decl | Proc | LabelStmt; scope: Scope }[] = [];
+
+    constructor(private readonly res: Resolution, private readonly outermost: Scope, private readonly links?: Links) {}
 
     program(p: Program): void {
+        for (const item of p.items) {
+            if (item.kind !== "do" || !item.module) continue;
+            const scope = new Scope(this.outermost, "global");
+            this.res.modules.set(item, scope);
+            for (const it of item.body) this.hoistLabels(it, scope);
+            this.hoist(item.body, scope, null);
+        }
         for (const item of p.items) this.hoistLabels(item, this.res.global);
         this.hoist(p.items, this.res.global, null);
+        this.linkWaiting();
         this.walkItems(p.items, this.res.global, null);
         this.checkRecursion();
         // From here on canReach() follows calls through an address as well.
@@ -263,11 +278,29 @@ class Analyzer {
         }
     }
 
+    // An EXTERNAL declaration of what another file defines is no symbol of its
+    // own; its name gets the meaning of the PUBLIC one once all are known.
+    private isLinked(item: Decl | Proc | LabelStmt, scope: Scope): boolean {
+        if (!this.links?.publicOf.has(item)) return false;
+        this.waiting.push({ item, scope });
+        return true;
+    }
+
+    private linkWaiting(): void {
+        for (const { item, scope } of this.waiting) {
+            const target = this.links!.publicOf.get(item)!;
+            const sym = target.kind === "label" ? this.res.global.lookupLocal(target.name) : this.publics.get(target);
+            if (!sym) throw new SemaError(`'${item.name}' is PUBLIC but not a label of the main program`, target.pos);
+            if (scope.define(item.name, sym)) throw new SemaError(`duplicate declaration of '${item.name}'`, item.pos);
+        }
+        this.waiting = [];
+    }
+
     // Declares the variables and procedures of one block.
     private hoist(items: Item[], scope: Scope, owner: Proc | null): void {
         for (const item of items) {
             if (item.kind === "proc") this.defineProc(item, scope);
-            if (item.kind !== "decl") continue;
+            if (item.kind !== "decl" || this.isLinked(item, scope)) continue;
             this.defineVar(item, scope, item.at !== undefined ? "absolute" : owner ? "local" : "global", owner ?? undefined);
             this.res.declsOf.get(owner)!.push(item);
         }
@@ -279,11 +312,13 @@ class Analyzer {
             : { kind: "var", decl: d, storage };
         const prev = scope.define(d.name, sym);
         if (prev) throw new SemaError(`duplicate declaration of '${d.name}'`, d.pos);
+        this.publics.set(d, sym);
     }
 
     private defineLabel(s: LabelStmt, scope: Scope): void {
         const { name, pos, linkage } = s;
-        if (linkage === "public") { this.res.publicLabels = true; return; }
+        if (linkage === "public") { this.res.publicLabels ||= !this.links?.closed; return; }
+        if (this.isLinked(s, scope)) return;
         const existing = scope.define(name, { kind: "label", name, pos, ...(linkage ? { linkage } : {}) });
         if (existing?.kind === "label") throw new SemaError(`duplicate label '${name}'`, pos);
         if (existing) throw new SemaError(`label '${name}' conflicts with existing declaration`, pos);
@@ -299,6 +334,7 @@ class Analyzer {
                 if (s.else) this.hoistLabels(s.else, scope);
                 return;
             case "do": case "while": case "iter":
+                if (s.kind === "do" && s.module) return;
                 for (const it of s.body) this.hoistLabels(it, scope);
                 return;
             case "case":
@@ -308,6 +344,7 @@ class Analyzer {
     }
 
     private defineProc(proc: Proc, parent: Scope): void {
+        if (this.isLinked(proc, parent)) return;
         const procScope = new Scope(parent, "proc");
         this.res.scopeOf.set(proc, procScope);
         this.res.procs.push(proc);
@@ -330,7 +367,7 @@ class Analyzer {
         }
 
         for (const item of proc.body) {
-            if (item.kind !== "decl") continue;
+            if (item.kind !== "decl" || this.isLinked(item, procScope)) continue;
             own.push(item);
             const idx = proc.params.indexOf(item.name);
             if (idx >= 0) {
@@ -372,7 +409,9 @@ class Analyzer {
             }
         }
 
-        const prev = parent.define(proc.name, { kind: "proc", proc, sig });
+        const sym: Sym = { kind: "proc", proc, sig };
+        this.publics.set(proc, sym);
+        const prev = parent.define(proc.name, sym);
         if (prev) throw new SemaError(`duplicate declaration of '${proc.name}'`, proc.pos);
     }
 
@@ -402,9 +441,12 @@ class Analyzer {
         for (const item of items) {
             if (item.kind === "decl") {
                 this.resolveBase(item, scope);
-                if (item.at) this.typeExpr(item.at, scope);
+                const whole = item.at && this.links?.overlays.get(item.at);
+                if (whole) this.res.symOf.set(item.at!, this.publics.get(whole)!);
+                else if (item.at) this.typeExpr(item.at, scope);
                 for (const e of item.initial ?? []) this.typeExpr(e, scope);
             } else if (item.kind === "proc") {
+                if (this.links?.publicOf.has(item)) continue;
                 const { caller } = this;
                 this.caller = item;
                 this.walkItems(item.body, this.res.scopeOf.get(item)!, item);
@@ -418,6 +460,7 @@ class Analyzer {
         if (items.some((it) => it.kind === "decl" || it.kind === "proc")) {
             scope = new Scope(scope, "block");
             this.hoist(items, scope, owner);
+            this.linkWaiting();
         }
         this.walkItems(items, scope, owner);
     }
@@ -439,6 +482,7 @@ class Analyzer {
             case "do":
             case "while":
                 if (s.kind === "while") this.typeExpr(s.cond, scope);
+                else if (s.module) { this.walkItems(s.body, this.res.modules.get(s)!, null); return; }
                 this.walkBlock(s.body, scope, enclosingProc);
                 return;
             case "iter": {

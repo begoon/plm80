@@ -1,0 +1,36 @@
+/* What CP/M provides, for programs that declare it EXTERNAL.
+   Compile it with them:  plm80 prog.plm cpm.plm --cpm  */
+
+CPM: DO;
+
+DECLARE BOOT$AT LITERALLY '0', BDOS$AT LITERALLY '5';
+
+DECLARE IOBYTE BYTE PUBLIC AT (3),      /* devices in use */
+    BDISK BYTE PUBLIC AT (4),           /* current disk and user */
+    MAXB ADDRESS PUBLIC AT (6),         /* end of free memory */
+    FCB (33) BYTE PUBLIC AT (5CH),      /* first name after the command */
+    FCB16 (16) BYTE PUBLIC AT (6CH),    /* second name */
+    BUFF (128) BYTE PUBLIC AT (80H);    /* rest of the command, disk buffer */
+
+/* BDOS calls without a result, with a byte and with an address. */
+
+MON1: PROCEDURE (FN, ARG) PUBLIC;
+    DECLARE FN BYTE, ARG ADDRESS;
+    GO TO BDOS$AT;
+END MON1;
+
+MON2: PROCEDURE (FN, ARG) BYTE PUBLIC;
+    DECLARE FN BYTE, ARG ADDRESS;
+    GO TO BDOS$AT;
+END MON2;
+
+MON3: PROCEDURE (FN, ARG) ADDRESS PUBLIC;
+    DECLARE FN BYTE, ARG ADDRESS;
+    GO TO BDOS$AT;
+END MON3;
+
+BOOT: PROCEDURE PUBLIC;
+    GO TO BOOT$AT;
+END BOOT;
+
+END CPM;

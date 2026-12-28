@@ -15,12 +15,15 @@ export type CodegenOptions = {
     origin?: number;
     stack?: number;
     vectors?: boolean;      // false: do not place jumps to INTERRUPT procedures
+    cpm?: boolean;          // stack below the BDOS, and back to CP/M at the end
 };
 
 // Where the stack pointer of the main program is kept, see planStack.
 const STACK_SLOT = "rt_sp";
 // The carry of the last operation that saves it: 0FFh or 0.
 const CARRY_SLOT = "rt_carry";
+// The end of a stack inside the program, see ownStack.
+const OWN_STACK = "rt_stack", OWN_STACK_SIZE = 256;
 
 export class CodegenError extends Error {
     constructor(message: string, readonly pos: Pos) {
@@ -80,6 +83,8 @@ class Codegen {
         this.emitVectors(origin);
         this.label("start");
         if (this.opts.stack !== undefined) this.ins("lxi", "sp", hex16(this.opts.stack));
+        else if (this.ownStack()) this.ins("lxi", "sp", OWN_STACK);
+        else if (this.opts.cpm) { this.ins("lhld", hex16(6)); this.ins("sphl"); }     // below the BDOS
 
         this.procs = this.res.procs.filter((p) => this.isUsed(p));
         this.planStack();
@@ -88,7 +93,8 @@ class Codegen {
         }
         // The program is over: no interrupt may resume it.
         if (this.interrupts().length > 0) this.ins("di");
-        this.ins("hlt");
+        if (this.opts.cpm) this.ins("jmp", hex16(0));
+        else this.ins("hlt");
 
         for (const proc of this.procs) {
             if (isElsewhere(proc)) {
@@ -181,6 +187,16 @@ class Codegen {
         this.stackSlot = true;
         this.readStackPtr();
         this.ins("shld", STACK_SLOT);
+    }
+
+    // A CP/M program that uses MEMORY takes everything up to the BDOS, so its
+    // stack cannot be there.
+    private ownStack(): boolean {
+        return this.opts.cpm === true && this.opts.stack === undefined && this.usesMemory();
+    }
+
+    private usesMemory(): boolean {
+        return [...this.res.symOf.values()].some((sym) => sym.kind === "var" && sym.decl === this.res.memory);
     }
 
     private isStackPtr(t: Expr | LValue): boolean { return this.res.predeclared.get(t) === "STACKPTR"; }
@@ -363,10 +379,8 @@ class Codegen {
         for (const d of groups.flat()) if (!d.data) emitDecl(d);
         if (this.stackSlot) this.text(`${STACK_SLOT}: ds 2`);
         if (this.carry.saves.size > 0) this.text(`${CARRY_SLOT}: ds 1`);
-        const { memory } = this.res;
-        for (const sym of this.res.symOf.values()) {
-            if (sym.kind === "var" && sym.decl === memory) { this.label(this.labels.ofDecl(memory)); return; }
-        }
+        if (this.ownStack()) { this.ins("ds", String(OWN_STACK_SIZE)); this.label(OWN_STACK); }
+        if (this.usesMemory()) this.label(this.labels.ofDecl(this.res.memory));
     }
 
     // Numbers up to 255 take a byte, others and addresses two.

@@ -6,7 +6,7 @@ const KEYWORD_SET = new Set<string>(KEYWORDS);
 const MAX_INCLUDES = 20;
 
 export function tokenize(source: string, opts: ControlOptions = {}): Token[] {
-    return scan(source, { opts, switches: new Switches(opts.set), openers: new Set() }, []);
+    return scan(source, { opts, switches: new Switches(opts.set), openers: new Set() }, opts.file === undefined ? [] : [opts.file]);
 }
 
 // The replacement text of a LITERALLY, where `$` has no special meaning.
@@ -20,7 +20,7 @@ function opensComment(text: string): boolean {
     return text.replace(/'[^']*'|\/\*[^]*?\*\//g, " ").includes("/*");
 }
 
-// `files` are the included files being read, the current one last.
+// `files` are the files being read, each included by the one before it.
 function scan(source: string, controls: Controls | null, files: string[]): Token[] {
     const file = files.at(-1);
     const tokens: Token[] = [];

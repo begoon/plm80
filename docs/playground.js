@@ -1206,7 +1206,7 @@ function withoutDrive(name) {
 var KEYWORD_SET = new Set(KEYWORDS);
 var MAX_INCLUDES = 20;
 function tokenize(source, opts = {}) {
-  return scan(source, { opts, switches: new Switches(opts.set), openers: new Set }, []);
+  return scan(source, { opts, switches: new Switches(opts.set), openers: new Set }, opts.file === undefined ? [] : [opts.file]);
 }
 function tokenizeText(source) {
   return scan(source, null, []);
@@ -1524,7 +1524,7 @@ function isElsewhere(p) {
   return p.at !== undefined || p.linkage === "external";
 }
 function isLibrary(p) {
-  return p.items.every((it) => it.kind === "decl" || it.kind === "proc" || it.kind === "label" && it.linkage !== undefined);
+  return p.items.every((it) => it.kind === "decl" || it.kind === "proc" || it.kind === "label" && it.linkage !== undefined || it.kind === "do" && it.module === true);
 }
 
 // src/parser.ts
@@ -2382,6 +2382,98 @@ function moduleBody(items) {
   return block.body;
 }
 
+// src/link.ts
+class LinkError extends Error {
+  pos;
+  constructor(message, pos) {
+    super(`${where(pos)}: ${message}`);
+    this.pos = pos;
+  }
+}
+function link(files) {
+  if (files.length === 1)
+    return files[0];
+  const mains = files.filter((f) => !isLibrary(f));
+  const [main, second] = mains;
+  if (second) {
+    const begin = (p) => p.items.find((it) => !isLibrary({ ...p, items: [it] })).pos;
+    throw new LinkError(`only one file can have statements outside procedures; the main program is at ${where(begin(main))}`, begin(second));
+  }
+  const linked = files.flatMap((f) => [...nodes(f.items)].filter((n) => n.linkage !== undefined));
+  const publics = new Map;
+  for (const it of linked) {
+    if (it.linkage !== "public")
+      continue;
+    const other = publics.get(it.name);
+    if (other)
+      throw new LinkError(`'${it.name}' is already PUBLIC at ${where(other.pos)}`, it.pos);
+    publics.set(it.name, it);
+  }
+  const publicOf = new Map;
+  const overlays = new Map;
+  let missing = false;
+  for (const it of linked) {
+    if (it.linkage !== "external")
+      continue;
+    const found = publics.get(it.name);
+    if (!found) {
+      missing = true;
+      continue;
+    }
+    const [here, there] = [describe(it), describe(found)];
+    if (it.kind === "decl" && found.kind === "decl" && here !== there && fits(it.type, found.type)) {
+      it.at = { kind: "addrOf", name: it.name, pos: it.pos };
+      delete it.linkage;
+      overlays.set(it.at, found);
+      continue;
+    }
+    if (here !== there)
+      throw new LinkError(`'${it.name}' is ${here} here, but ${there} at ${where(found.pos)}`, it.pos);
+    publicOf.set(it, found);
+  }
+  const closed = main !== undefined && !missing;
+  if (closed) {
+    for (const it of publics.values())
+      if (it.kind !== "label")
+        delete it.linkage;
+  }
+  const { origin, pos } = main ?? files.find((f) => f.origin !== undefined) ?? files[0];
+  const modules = files.filter((f) => f !== main).map((f) => ({ kind: "do", module: true, body: f.items, pos: f.pos }));
+  return { kind: "program", items: [...modules, ...main?.items ?? []], links: { publicOf, overlays, closed }, pos, ...origin !== undefined ? { origin } : {} };
+}
+function describe(it) {
+  if (it.kind === "label")
+    return "a LABEL";
+  if (it.kind === "decl")
+    return typeName(it.type);
+  const params = it.params.map((name) => {
+    const d = it.body.find((b) => b.kind === "decl" && b.name === name);
+    return d ? typeName(d.type) : "?";
+  });
+  return `a PROCEDURE${params.length > 0 ? ` (${params.join(", ")})` : ""}${it.returnType ? ` ${scalar(it.returnType)}` : ""}`;
+}
+function fits(view, whole) {
+  if (view.kind === "array" || view.kind === "struct" && view.count !== undefined)
+    return true;
+  return bytes(view) <= bytes(whole);
+}
+function bytes(t) {
+  if (t.kind === "array")
+    return t.size * (t.element === "byte" ? 1 : 2);
+  if (t.kind === "struct")
+    return t.stride * (t.count ?? 1);
+  return t.kind === "byte" ? 1 : 2;
+}
+var scalar = (kind) => kind === "byte" ? "BYTE" : "ADDRESS";
+function typeName(t) {
+  if (t.kind === "array")
+    return `an array of ${scalar(t.element)}`;
+  if (t.kind !== "struct")
+    return scalar(t.kind);
+  const members = t.members.map((m) => `${m.name} ${m.type.kind === "array" ? `(${m.type.size}) ${scalar(m.type.element)}` : scalar(m.type.kind)}`);
+  return `${t.count === undefined ? "a" : "an array of"} STRUCTURE (${members.join(", ")})`;
+}
+
 // src/sema.ts
 class Scope {
   parent;
@@ -2431,6 +2523,7 @@ function analyze(program) {
   outermost.define("MEMORY", { kind: "var", decl: memory, storage: "global" });
   const res = {
     global: new Scope(outermost, "global"),
+    modules: new Map,
     procs: [],
     declsOf: new Map([[null, []]]),
     memory,
@@ -2457,22 +2550,38 @@ function analyze(program) {
     labelTaken: false,
     memberOf: new Map
   };
-  const a = new Analyzer(res);
+  const a = new Analyzer(res, outermost, program.links);
   a.program(program);
   return res;
 }
 
 class Analyzer {
   res;
+  outermost;
+  links;
   caller = null;
   enabling = new Map;
-  constructor(res) {
+  publics = new Map;
+  waiting = [];
+  constructor(res, outermost, links) {
     this.res = res;
+    this.outermost = outermost;
+    this.links = links;
   }
   program(p) {
+    for (const item of p.items) {
+      if (item.kind !== "do" || !item.module)
+        continue;
+      const scope = new Scope(this.outermost, "global");
+      this.res.modules.set(item, scope);
+      for (const it of item.body)
+        this.hoistLabels(it, scope);
+      this.hoist(item.body, scope, null);
+    }
     for (const item of p.items)
       this.hoistLabels(item, this.res.global);
     this.hoist(p.items, this.res.global, null);
+    this.linkWaiting();
     this.walkItems(p.items, this.res.global, null);
     this.checkRecursion();
     if (this.res.addressCalls.size > 0) {
@@ -2570,11 +2679,28 @@ class Analyzer {
       }
     }
   }
+  isLinked(item, scope) {
+    if (!this.links?.publicOf.has(item))
+      return false;
+    this.waiting.push({ item, scope });
+    return true;
+  }
+  linkWaiting() {
+    for (const { item, scope } of this.waiting) {
+      const target = this.links.publicOf.get(item);
+      const sym = target.kind === "label" ? this.res.global.lookupLocal(target.name) : this.publics.get(target);
+      if (!sym)
+        throw new SemaError(`'${item.name}' is PUBLIC but not a label of the main program`, target.pos);
+      if (scope.define(item.name, sym))
+        throw new SemaError(`duplicate declaration of '${item.name}'`, item.pos);
+    }
+    this.waiting = [];
+  }
   hoist(items, scope, owner) {
     for (const item of items) {
       if (item.kind === "proc")
         this.defineProc(item, scope);
-      if (item.kind !== "decl")
+      if (item.kind !== "decl" || this.isLinked(item, scope))
         continue;
       this.defineVar(item, scope, item.at !== undefined ? "absolute" : owner ? "local" : "global", owner ?? undefined);
       this.res.declsOf.get(owner).push(item);
@@ -2585,13 +2711,16 @@ class Analyzer {
     const prev = scope.define(d.name, sym);
     if (prev)
       throw new SemaError(`duplicate declaration of '${d.name}'`, d.pos);
+    this.publics.set(d, sym);
   }
   defineLabel(s, scope) {
     const { name, pos, linkage } = s;
     if (linkage === "public") {
-      this.res.publicLabels = true;
+      this.res.publicLabels ||= !this.links?.closed;
       return;
     }
+    if (this.isLinked(s, scope))
+      return;
     const existing = scope.define(name, { kind: "label", name, pos, ...linkage ? { linkage } : {} });
     if (existing?.kind === "label")
       throw new SemaError(`duplicate label '${name}'`, pos);
@@ -2611,6 +2740,8 @@ class Analyzer {
       case "do":
       case "while":
       case "iter":
+        if (s.kind === "do" && s.module)
+          return;
         for (const it of s.body)
           this.hoistLabels(it, scope);
         return;
@@ -2621,6 +2752,8 @@ class Analyzer {
     }
   }
   defineProc(proc, parent) {
+    if (this.isLinked(proc, parent))
+      return;
     const procScope = new Scope(parent, "proc");
     this.res.scopeOf.set(proc, procScope);
     this.res.procs.push(proc);
@@ -2644,7 +2777,7 @@ class Analyzer {
         throw new SemaError(`parameter '${proc.params[i]}' has no DECLARE in body of '${proc.name}'`, proc.pos);
     }
     for (const item of proc.body) {
-      if (item.kind !== "decl")
+      if (item.kind !== "decl" || this.isLinked(item, procScope))
         continue;
       own.push(item);
       const idx = proc.params.indexOf(item.name);
@@ -2691,7 +2824,9 @@ class Analyzer {
         }
       }
     }
-    const prev = parent.define(proc.name, { kind: "proc", proc, sig });
+    const sym = { kind: "proc", proc, sig };
+    this.publics.set(proc, sym);
+    const prev = parent.define(proc.name, sym);
     if (prev)
       throw new SemaError(`duplicate declaration of '${proc.name}'`, proc.pos);
   }
@@ -2721,11 +2856,16 @@ class Analyzer {
     for (const item of items) {
       if (item.kind === "decl") {
         this.resolveBase(item, scope);
-        if (item.at)
+        const whole = item.at && this.links?.overlays.get(item.at);
+        if (whole)
+          this.res.symOf.set(item.at, this.publics.get(whole));
+        else if (item.at)
           this.typeExpr(item.at, scope);
         for (const e of item.initial ?? [])
           this.typeExpr(e, scope);
       } else if (item.kind === "proc") {
+        if (this.links?.publicOf.has(item))
+          continue;
         const { caller } = this;
         this.caller = item;
         this.walkItems(item.body, this.res.scopeOf.get(item), item);
@@ -2738,6 +2878,7 @@ class Analyzer {
     if (items.some((it) => it.kind === "decl" || it.kind === "proc")) {
       scope = new Scope(scope, "block");
       this.hoist(items, scope, owner);
+      this.linkWaiting();
     }
     this.walkItems(items, scope, owner);
   }
@@ -2763,6 +2904,10 @@ class Analyzer {
       case "while":
         if (s.kind === "while")
           this.typeExpr(s.cond, scope);
+        else if (s.module) {
+          this.walkItems(s.body, this.res.modules.get(s), null);
+          return;
+        }
         this.walkBlock(s.body, scope, enclosingProc);
         return;
       case "iter": {
@@ -3357,6 +3502,12 @@ class Labels {
     };
     this.addExternals(res);
     for (const proc of procs)
+      if (proc.linkage === "public")
+        this.add(proc, proc.name);
+    for (const d of res.declsOf.get(null))
+      if (d.linkage === "public")
+        this.add(d, d.name);
+    for (const proc of procs)
       if (proc.linkage !== "external")
         this.add(proc, proc.name);
     for (const proc of procs)
@@ -3409,7 +3560,7 @@ class Labels {
     for (const d of [...res.declsOf.values()].flat())
       if (d.linkage === "external")
         share(d, d.name, null);
-    for (const scope of [res.global, ...res.scopeOf.values()]) {
+    for (const scope of [res.global, ...res.modules.values(), ...res.scopeOf.values()]) {
       for (const sym of scope.symbols())
         if (sym.kind === "label" && sym.linkage)
           share(sym, sym.name, null);
@@ -4282,6 +4433,8 @@ class CarryFlow {
 // src/codegen.ts
 var STACK_SLOT = "rt_sp";
 var CARRY_SLOT = "rt_carry";
+var OWN_STACK = "rt_stack";
+var OWN_STACK_SIZE = 256;
 
 class CodegenError extends Error {
   pos;
@@ -4346,6 +4499,12 @@ class Codegen {
     this.label("start");
     if (this.opts.stack !== undefined)
       this.ins("lxi", "sp", hex16(this.opts.stack));
+    else if (this.ownStack())
+      this.ins("lxi", "sp", OWN_STACK);
+    else if (this.opts.cpm) {
+      this.ins("lhld", hex16(6));
+      this.ins("sphl");
+    }
     this.procs = this.res.procs.filter((p) => this.isUsed(p));
     this.planStack();
     for (const item of this.program.items) {
@@ -4354,7 +4513,10 @@ class Codegen {
     }
     if (this.interrupts().length > 0)
       this.ins("di");
-    this.ins("hlt");
+    if (this.opts.cpm)
+      this.ins("jmp", hex16(0));
+    else
+      this.ins("hlt");
     for (const proc of this.procs) {
       if (isElsewhere(proc)) {
         if (this.hasEntry(proc)) {
@@ -4437,6 +4599,12 @@ class Codegen {
     this.stackSlot = true;
     this.readStackPtr();
     this.ins("shld", STACK_SLOT);
+  }
+  ownStack() {
+    return this.opts.cpm === true && this.opts.stack === undefined && this.usesMemory();
+  }
+  usesMemory() {
+    return [...this.res.symOf.values()].some((sym) => sym.kind === "var" && sym.decl === this.res.memory);
   }
   isStackPtr(t) {
     return this.res.predeclared.get(t) === "STACKPTR";
@@ -4636,13 +4804,12 @@ class Codegen {
       this.text(`${STACK_SLOT}: ds 2`);
     if (this.carry.saves.size > 0)
       this.text(`${CARRY_SLOT}: ds 1`);
-    const { memory } = this.res;
-    for (const sym of this.res.symOf.values()) {
-      if (sym.kind === "var" && sym.decl === memory) {
-        this.label(this.labels.ofDecl(memory));
-        return;
-      }
+    if (this.ownStack()) {
+      this.ins("ds", String(OWN_STACK_SIZE));
+      this.label(OWN_STACK);
     }
+    if (this.usesMemory())
+      this.label(this.labels.ofDecl(this.res.memory));
   }
   emitList(label, values) {
     this.label(label);
@@ -6935,14 +7102,18 @@ function hex16(n) {
 
 // src/compile.ts
 function compile(source, opts = {}) {
-  const tokens = preprocess(tokenize(source, opts));
-  const ast = parse2(tokens);
-  const res = analyze(ast);
-  return generate(ast, res, opts);
+  return compileFiles([{ text: source }], opts);
+}
+function compileFiles(files, opts = {}) {
+  const ast = link(files.map((f) => parseFile(f, opts)));
+  return generate(ast, analyze(ast), opts);
+}
+function parseFile(f, opts = {}) {
+  return parse2(preprocess(tokenize(f.text, { ...opts, ...f.name !== undefined ? { file: f.name } : {} })));
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 19:35:26";
+var BUILD_TIME = "2026-12-28 19:51:58";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());

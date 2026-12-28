@@ -120,10 +120,12 @@ job on the simulator with a small CP/M around it.
 
 ## B. Programs of several files
 
-- [ ] `plm80 A.plm B.plm`: check `EXTERNAL` against `PUBLIC` and write one asm
+- [x] `plm80 A.plm B.plm`: check `EXTERNAL` against `PUBLIC` and write one asm
       file. This needs no linker and still allows optimizing across files
-- [ ] A `--cpm` option: origin `100H`, stack from address 6, return to CP/M at
+- [x] A `--cpm` option: origin `100H`, stack from address 6, return to CP/M at
       the end instead of `HLT`
+- [x] `DIR` of CP/M 3, eight files, compiles and works on the simulator. The CP/M
+      2.2 tools need only `docs/examples/cpm.plm` next to them
 
 ## C. Trust
 

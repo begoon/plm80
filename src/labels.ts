@@ -7,7 +7,8 @@ import type { Resolution, Sym } from "./sema.ts";
     `proc_name` for parameters, locals and labels inside a procedure.  Two
     symbols can still want the same text (global A_B, local B of A), so a
     taken or reserved name gets a numeric suffix.  Slots of AT procedures
-    are named first because hand-written shims refer to them.  What is
+    are named first because hand-written shims refer to them, and so is
+    what is PUBLIC.  What is
     EXTERNAL has the plain name even inside a procedure, and the same one
     each time it is declared.                                            */
 
@@ -28,6 +29,8 @@ export class Labels {
             for (const d of res.declsOf.get(proc)!) this.add(d, `${proc.name}_${d.name}`);
         };
         this.addExternals(res);
+        for (const proc of procs) if (proc.linkage === "public") this.add(proc, proc.name);
+        for (const d of res.declsOf.get(null)!) if (d.linkage === "public") this.add(d, d.name);
         for (const proc of procs) if (proc.linkage !== "external") this.add(proc, proc.name);
         for (const proc of procs) if (isElsewhere(proc)) addLocals(proc);
         for (const d of res.declsOf.get(null)!) this.add(d, d.name);
@@ -60,7 +63,7 @@ export class Labels {
             else for (const d of slots(p)) this.add(d, `${p.name}_${d.name}`);
         }
         for (const d of [...res.declsOf.values()].flat()) if (d.linkage === "external") share(d, d.name, null);
-        for (const scope of [res.global, ...res.scopeOf.values()]) {
+        for (const scope of [res.global, ...res.modules.values(), ...res.scopeOf.values()]) {
             for (const sym of scope.symbols()) if (sym.kind === "label" && sym.linkage) share(sym, sym.name, null);
         }
     }

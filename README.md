@@ -36,7 +36,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- Linking: `PUBLIC` and `EXTERNAL` are understood, but one file is compiled at a time.
+- Object files: several source files are compiled together into one asm file, not one by one.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
 - The flags `ZERO`, `SIGN` and `PARITY`: compare the value instead.
@@ -83,6 +83,7 @@ bunx rk86 --exit-halt foo.bin          # run on a Radio-86RK emulator
 | --- | --- |
 | `-o <path>` | Output `.asm` path (default: input name with `.plm` replaced by `.asm`). |
 | `--org <hex>` | `org` address for the code section. Default: the program's own `100H:` line, or `0100h`. Pass `0` for Radio-86RK. |
+| `--cpm` | For a CP/M program: the stack goes below the BDOS (or inside the program if that uses `MEMORY`), and the end of the program returns to CP/M instead of halting. See [CP/M programs](#cpm-programs). |
 | `--stack <hex>` | Emit `lxi sp, <hex>` as the first instruction. For rk86 pass `76CFh` (just below video memory). |
 | `--set <name>[=<n>]` | Set a switch for `$IF`. Can be given several times. |
 | `--no-vectors` | Do not place jumps to `INTERRUPT` procedures at `8 * n`. |
@@ -104,6 +105,7 @@ Each program in `docs/examples/` is a complete source you can build and run, and
 | [`docs/examples/sum.plm`](docs/examples/sum.plm) | `PROCEDURE` with args + return value, array indexing, recursion-free self-contained proc. |
 | [`docs/examples/hello.plm`](docs/examples/hello.plm) | Radio-86RK monitor ROM calls via `REGS(...)` + `.` address-of. |
 | [`docs/examples/literally.plm`](docs/examples/literally.plm) | `LITERALLY` macros for named constants: monitor vectors, loop bound, byte literals. |
+| [`docs/examples/cpm.plm`](docs/examples/cpm.plm) | Not a program but a second file for CP/M programs: BDOS calls and the variables in page 0 as `PUBLIC` names. |
 | [`docs/examples/strlen.plm`](docs/examples/strlen.plm) | C-like strlen accepting any string address — walks it with a `BASED` variable. |
 | [`docs/examples/list.plm`](docs/examples/list.plm) | Linked list: array of `STRUCTURE` walked through a `BASED` structure. |
 | [`docs/examples/hanoi.plm`](docs/examples/hanoi.plm) | Towers of Hanoi with a recursive `REENTRANT` procedure. |
@@ -194,6 +196,14 @@ CALL BDOS(0, 0);
 EOF
 ```
 
+`--cpm` sets the stack pointer and returns to CP/M at the end. Without it the program runs on the small stack it gets from CP/M and halts the machine. The stack goes to the top of memory, below the BDOS. A program that uses `MEMORY` usually takes all of that for itself, so it gets 256 bytes of its own instead; `--stack`, or an assignment to `STACKPTR`, chooses another place.
+
+Programs from CP/M itself declare `MON1`, `BOOT`, `FCB` and the like `EXTERNAL`. [`docs/examples/cpm.plm`](docs/examples/cpm.plm) provides them:
+
+```bash
+plm80 pip.plm cpm.plm --cpm -o pip.asm
+```
+
 `GO TO` a number leaves for that address with the procedure's parameters in `C` and `E` (`BYTE`) or `BC` and `DE` (`ADDRESS`), as Intel's compiler passes them. The routine there returns to the caller of the procedure, with a result in `A` or `HL`. `GO TO` a variable does the same for the address it holds.
 
 `STACKPTR` is the stack pointer, to read and to assign:
@@ -243,7 +253,15 @@ All others, such as `$TITLE` or `$EJECT`, are skipped, and so are misspelled one
 
 ### PUBLIC and EXTERNAL
 
-`PUBLIC` procedures are kept even if nothing calls them, and `PUBLIC` variables always stay in memory. `EXTERNAL` procedures, variables and labels are used under their plain lowercase names, which the output lists in its second line and does not define. Put the definitions in place of the last line, `end`, before assembling it:
+Give all files of a program at once, in any order:
+
+```bash
+plm80 main.plm sort.plm display.plm -o prog.asm
+```
+
+One of them has the main program; the others contain only declarations. What a file declares is its own, unless it is `PUBLIC`: then the others can use it by declaring it `EXTERNAL`. Procedures have to agree in their result and in the types of their parameters. A variable may be declared with another type, for another view of the same memory, if that is not larger; an array has the length given in the `PUBLIC` declaration if its elements are the same. If nothing is missing, the whole is optimized like a single file. Without `-o`, the output is named after the first file.
+
+What no file defines can be added in assembly language. In that case, and in a single file, `PUBLIC` procedures are kept even if nothing calls them, and `PUBLIC` variables always stay in memory. `EXTERNAL` procedures, variables and labels are used under their plain lowercase names, which the output lists in its second line and does not define. Put the definitions in place of the last line, `end`, before assembling it:
 
 ```bash
 plm80 prog.plm -o prog.asm
@@ -369,6 +387,7 @@ plm-80/
 │  ├─ sema.ts       # scopes, resolution, typing
 │  ├─ codegen.ts    # AST + Resolution -> asm8 text
 │  ├─ peephole.ts   # clean-up of the instruction stream
+│  ├─ link.ts       # several files as one program
 │  ├─ carry.ts      # which operations have to save the carry
 │  ├─ usage.ts      # which variables a loop and its callees touch
 │  └─ cli.ts        # argument parsing + stage selection
@@ -416,7 +435,6 @@ Rough ordering, highest leverage first within each group.
 1. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
 2. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
 3. **The gaps** listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
-4. **Multi-module builds.** Several files at once, with `EXTERNAL` checked against `PUBLIC`.
 
 ### Tooling and quality
 

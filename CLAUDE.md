@@ -39,6 +39,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | `src/codegen.ts` | Tree-walking emitter → asm8 text. Consults `Resolution` for symbol kinds and label names. Throws `CodegenError` for unsupported constructs (always with a position and a hint). |
 | `src/asm.ts` | Instruction objects (`Line`) and their asm8 text form. |
 | `src/peephole.ts` | Jump simplification and redundant-load removal on the instruction stream. `AT` variables are volatile. |
+| `src/link.ts` | `link(programs)`: several files as one `Program`. Library files become `do` blocks with `module: true`; `links.publicOf` pairs EXTERNAL with PUBLIC declarations, `links.overlays` holds the made-up `AT` of variables declared with another type. Removes `linkage` from PUBLIC items if nothing is missing. |
 | `src/carry.ts` | `CarryFlow`: which operations may be the last to set the carry before a `CARRY`, `PLUS`, `MINUS`, `SCL` or `SCR` (`saves`), and uses with nothing before them (`blind`). |
 | `src/usage.ts` | Which variables a loop and the procedures it calls touch; decides what may live in a register. |
 | `src/labels.ts` | Gives every symbol a unique asm label (`foo`, `proc_x`, numeric suffix on collision). Always go through it. |
@@ -63,6 +64,10 @@ Conditions test bit 0 only (`condJump`), as Intel does; comparisons give 0FFh or
 Scopes: every `DO` with declarations is a `block` scope; procedures nest. Later stages must not look names up again: use `res.symOf` (also set for `call`, `iter` and `goto` statements), `res.procs` (all procedures) and `res.declsOf` (variables by owning procedure, `null` = main, blocks included). Walk code with `ownNodes` to leave out nested procedures. Labels are one namespace per procedure (`hoistLabels`). A module `NAME: DO; ... END NAME;` is unwrapped by `moduleBody` in the parser.
 
 `AT` holds an expression: a number gets an `equ` (`absolute`), part of another variable an alias like `x+1` (`Labels.alias`, `overlaid`), so the peephole pass sees one base label. `DATA` goes first in the data section, outside the frames (`isFrameVar`); `MEMORY` is a label at its end.
+
+Several files: the main program stays in `res.global`; each module has a scope in `res.modules` whose parent is the outermost scope, so names do not leak. A linked EXTERNAL gets no symbol of its own (`isLinked`): it is not in `res.procs` or `res.declsOf`, and `linkWaiting` binds its name to the symbol of the PUBLIC one. Positions carry `file` when there is more than one source.
+
+`--cpm` (`opts.cpm`): stack from address 6, or `rt_stack` before `MEMORY` if that is used (`ownStack`); `jmp 0` at the end.
 
 `PUBLIC` / `EXTERNAL` are `linkage` on declarations, procedures and `DECLARE ... LABEL` (a `LabelStmt` that is not a place). `isElsewhere(proc)` = `AT` or `EXTERNAL`. External code may call anything `PUBLIC` (`Usage.callsBack`) and jump to `PUBLIC` labels. A file of declarations only is a library (`isLibrary`).
 
@@ -128,6 +133,7 @@ Test files:
 - `test/fuzz.test.ts` — random expressions and programs against a reference evaluator. `FUZZ_SEED=n FUZZ_CASES=n` for longer runs; do that after any codegen or peephole change.
 - `test/bench.test.ts` — cycle and size limits; `BENCH=1` prints the figures. Lower the limits when they improve.
 - `test/controls.test.ts` — control lines, includes, positions in included files.
+- `test/link.test.ts` — several files, `--cpm`.
 - `test/peephole.test.ts` — rewrite rules.
 - `test/e2e.test.ts` — compile → assemble → run under rk86 → grep stdout for expected output. ~1.5s per case.
 

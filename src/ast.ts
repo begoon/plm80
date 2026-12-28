@@ -14,7 +14,17 @@ export type Member = {
     offset: number;
 };
 
-export type Program = { kind: "program"; items: Item[]; origin?: number; pos: Pos };
+export type Program = {
+    kind: "program";
+    items: Item[];
+    origin?: number;
+    links?: Links;      // set for a program of several files
+    pos: Pos;
+};
+// EXTERNAL declarations and the PUBLIC ones they stand for.  `closed`: nothing
+// is left to be defined outside.  `overlays`: the AT (.NAME) given to variables
+// declared differently, and the PUBLIC variable each means.
+export type Links = { publicOf: Map<Item, Item>; overlays: Map<Expr, Decl>; closed: boolean };
 export type Item = Decl | Proc | Stmt;
 
 // Meant for other files, or defined in one.
@@ -67,7 +77,8 @@ export type Stmt =
 
 export type AssignStmt = { kind: "assign"; targets: LValue[]; value: Expr; pos: Pos };
 export type IfStmt = { kind: "if"; cond: Expr; then: Stmt; else?: Stmt; pos: Pos };
-export type DoStmt = { kind: "do"; body: Item[]; pos: Pos };
+// `module`: one file of several, see link.ts.
+export type DoStmt = { kind: "do"; body: Item[]; module?: boolean; pos: Pos };
 export type WhileStmt = { kind: "while"; cond: Expr; body: Item[]; pos: Pos };
 export type IterStmt = {
     kind: "iter";
@@ -159,5 +170,6 @@ export function isElsewhere(p: Proc): boolean {
 // A file of nothing but declarations is a library: anything in it may be used
 // from elsewhere.
 export function isLibrary(p: Program): boolean {
-    return p.items.every((it) => it.kind === "decl" || it.kind === "proc" || (it.kind === "label" && it.linkage !== undefined));
+    return p.items.every((it) => it.kind === "decl" || it.kind === "proc" || (it.kind === "label" && it.linkage !== undefined) ||
+        (it.kind === "do" && it.module === true));
 }

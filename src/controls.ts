@@ -14,8 +14,10 @@ export type Included = { name: string; text: string };
 
 export type ControlOptions = {
     // Finds a file for $INCLUDE; `from` is the name of the file asking, if
-    // that was itself included.
+    // that is known (`file`) or was itself included.
     include?: (name: string, from: string | undefined) => Included | null;
+    // What positions call the source itself; needed if there are several.
+    file?: string;
     // Switches set before the program starts.
     set?: Record<string, number>;
 };
