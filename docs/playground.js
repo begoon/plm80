@@ -1337,8 +1337,12 @@ class Parser {
     let at;
     let regs;
     let interrupt;
-    while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT")) {
-      if (this.isKw("INTERRUPT")) {
+    let reentrant = false;
+    while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT") || this.isKw("REENTRANT")) {
+      if (this.isKw("REENTRANT")) {
+        this.eatKw("REENTRANT");
+        reentrant = true;
+      } else if (this.isKw("INTERRUPT")) {
         const kw = this.eatKw("INTERRUPT");
         if (interrupt !== undefined)
           throw new ParseError(`duplicate INTERRUPT`, kw.pos);
@@ -1392,6 +1396,9 @@ class Parser {
     if (interrupt !== undefined && (params.length > 0 || returnType || at !== undefined)) {
       throw new ParseError(`INTERRUPT procedure ${nameTok.text} cannot have parameters, a type, AT or REGS`, nameTok.pos);
     }
+    if (reentrant && (interrupt !== undefined || at !== undefined)) {
+      throw new ParseError(`REENTRANT cannot be combined with INTERRUPT or AT on procedure ${nameTok.text}`, nameTok.pos);
+    }
     const proc = {
       kind: "proc",
       name: nameTok.text,
@@ -1407,6 +1414,8 @@ class Parser {
       proc.regs = regs;
     if (interrupt !== undefined)
       proc.interrupt = interrupt;
+    if (reentrant)
+      proc.reentrant = true;
     return proc;
   }
   declarations(out) {
@@ -1910,6 +1919,17 @@ class Parser {
   }
 }
 
+// src/ast.ts
+function* nodes(x) {
+  if (typeof x !== "object" || x === null)
+    return;
+  if (!Array.isArray(x) && typeof x.kind === "string")
+    yield x;
+  for (const [key, value] of Object.entries(x))
+    if (key !== "pos")
+      yield* nodes(value);
+}
+
 // src/sema.ts
 class Scope {
   parent;
@@ -1980,7 +2000,7 @@ class Analyzer {
     this.hoistDecls(p.items, this.res.global, "global");
     for (const item of p.items)
       this.walkItem(item, this.res.global);
-    this.rejectRecursion();
+    this.checkRecursion(p);
     this.checkInterrupts(p);
   }
   checkInterrupts(p) {
@@ -2013,8 +2033,8 @@ class Analyzer {
         throw new SemaError(`${enabling.op.toUpperCase()} in '${proc.name}' would let an interrupt interrupt itself; ` + `interrupts are enabled again when the INTERRUPT procedure returns`, enabling.pos);
       }
       const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
-      if (own && outsideInterrupt.has(proc)) {
-        throw new SemaError(`procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` + `its parameters and variables in mid-call; use a separate copy for the interrupt`, proc.pos);
+      if (own && !proc.reentrant && outsideInterrupt.has(proc)) {
+        throw new SemaError(`procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` + `its parameters and variables in mid-call; declare it REENTRANT`, proc.pos);
       }
     }
   }
@@ -2028,15 +2048,42 @@ class Analyzer {
     if (!edges.has(callee))
       edges.set(callee, pos);
   }
-  rejectRecursion() {
+  checkRecursion(p) {
     for (const [caller, edges] of this.res.calls) {
       if (!caller)
         continue;
       for (const [callee, pos] of edges) {
-        if (!canReach(this.res, callee, caller))
+        if (callee.reentrant || !canReach(this.res, callee, caller))
           continue;
-        const how = callee === caller ? "" : ` through '${callee.name}'`;
-        throw new SemaError(`procedure '${caller.name}' calls itself${how}; recursion needs REENTRANT, which is not supported`, pos);
+        const how = callee === caller ? "" : ` through '${caller.name}'`;
+        throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
+      }
+    }
+    for (const proc of p.items)
+      if (proc.kind === "proc" && proc.reentrant)
+        this.checkReentrant(proc);
+  }
+  checkReentrant(proc) {
+    const own = new Set(proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined));
+    for (const d of own) {
+      if (d.initial)
+        throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+    }
+    const scope = this.res.scopeOf.get(proc);
+    for (const node of nodes(proc.body)) {
+      if (node.kind !== "call")
+        continue;
+      const call = node;
+      const callee = scope.lookup(call.name);
+      if (callee?.kind !== "proc" || !canReach(this.res, callee.proc, proc))
+        continue;
+      for (const arg of nodes(call.args)) {
+        if (arg.kind !== "addrOf")
+          continue;
+        const sym = this.res.symOf.get(arg);
+        if ((sym?.kind === "var" || sym?.kind === "param") && own.has(sym.decl)) {
+          throw new SemaError(`cannot pass the address of '${sym.decl.name}' to a call that runs '${proc.name}' again; use a global variable`, arg.pos);
+        }
       }
     }
   }
@@ -2558,6 +2605,11 @@ class Analyzer {
       }
     }
   }
+}
+function reenters(res, caller, callee) {
+  if (!callee.reentrant || !caller)
+    return false;
+  return canReach(res, callee, caller) || res.inInterrupt.has(caller) && res.outsideInterrupt.has(callee);
 }
 function canReach(res, from, to, seen = new Set) {
   if (from === to)
@@ -3176,6 +3228,13 @@ class Usage {
     for (const [proc, scope] of res.scopeOf)
       this.byProc.set(proc, this.direct(proc.body, scope).touched);
     this.findShared(program);
+    for (const [proc, decls] of this.byProc) {
+      if (proc.reentrant) {
+        for (const d of decls)
+          if (!proc.body.includes(d))
+            this.outlives.add(d);
+      }
+    }
   }
   findShared(program) {
     if (this.res.inInterrupt.size === 0)
@@ -3276,15 +3335,6 @@ class Usage {
   declOf(sym) {
     return sym?.kind === "var" || sym?.kind === "param" ? sym.decl : undefined;
   }
-}
-function* nodes(x) {
-  if (typeof x !== "object" || x === null)
-    return;
-  if (!Array.isArray(x) && typeof x.kind === "string")
-    yield x;
-  for (const [key, value] of Object.entries(x))
-    if (key !== "pos")
-      yield* nodes(value);
 }
 
 // src/codegen.ts
@@ -3593,6 +3643,8 @@ class Codegen {
         return;
       case "return":
         this.spill();
+        if (s.value && this.emitTailCall(s.value))
+          return;
         if (s.value)
           this.evalValue(s.value, this.procReturnType());
         if (this.interruptEnd)
@@ -4081,13 +4133,113 @@ class Codegen {
     const widths = sym.sig.params.map((p) => p === "byte" ? "byte" : "word");
     if (this.reg)
       this.ins("push", "b");
+    const frame = reenters(this.res, this.currentProc, proc) ? this.frameOf(proc) : null;
+    if (frame)
+      this.saveFrame(frame);
     if (proc.regs)
       this.emitRegArgs(args, widths, proc.regs, pos);
     else
-      this.emitSlotArgs(proc, args, widths);
+      this.emitSlotArgs(proc, args, widths, frame !== null);
     this.ins("call", this.labels.ofProc(proc));
+    if (frame)
+      this.restoreFrame(frame, proc.returnType);
     if (this.reg)
       this.ins("pop", "b");
+  }
+  frameOf(proc) {
+    const own = proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+    if (own.length === 0)
+      return null;
+    return { label: this.labels.ofDecl(own[0]), size: own.reduce((n, d) => n + sizeOf(d.type), 0) };
+  }
+  frameWords({ size }) {
+    const at = [];
+    for (let i = 0;i + 1 < size; i += 2)
+      at.push(i);
+    if (size % 2 === 1)
+      at.push(size - 2);
+    return at;
+  }
+  saveFrame(frame) {
+    const { label, size } = frame;
+    if (size === 1) {
+      this.ins("lda", label);
+      this.ins("push", "psw");
+    } else if (size <= INLINE_FRAME) {
+      for (const i of this.frameWords(frame)) {
+        this.ins("lhld", offset(label, i));
+        this.ins("push", "h");
+      }
+    } else {
+      this.ins("lxi", "h", label);
+      this.repeat(size, "save", () => {
+        this.ins("mov", "a", "m");
+        this.ins("push", "psw");
+        this.ins("inx", "sp");
+        this.ins("inx", "h");
+      });
+    }
+  }
+  restoreFrame(frame, result) {
+    const { label, size } = frame;
+    if (size === 1) {
+      this.ins("pop", "d");
+      this.ins("mov", "e", "a");
+      this.ins("mov", "a", "d");
+      this.ins("sta", label);
+      this.ins("mov", "a", "e");
+      return;
+    }
+    const wide = result === "word" || result === "address";
+    if (wide)
+      this.ins("xchg");
+    if (size <= INLINE_FRAME) {
+      for (const i of this.frameWords(frame).reverse()) {
+        this.ins("pop", "h");
+        this.ins("shld", offset(label, i));
+      }
+    } else {
+      if (result === "byte")
+        this.ins("mov", "e", "a");
+      this.ins("lxi", "h", offset(label, size - 1));
+      this.repeat(size, "restore", () => {
+        this.ins("dcx", "sp");
+        this.ins("pop", "psw");
+        this.ins("mov", "m", "a");
+        this.ins("dcx", "h");
+      });
+      if (result === "byte")
+        this.ins("mov", "a", "e");
+    }
+    if (wide)
+      this.ins("xchg");
+  }
+  repeat(n, hint, body) {
+    const loop = this.fresh(hint);
+    if (n <= 256)
+      this.ins("mvi", "b", hex8(n));
+    else
+      this.ins("lxi", "b", hex16(n));
+    this.label(loop);
+    body();
+    if (n <= 256)
+      this.ins("dcr", "b");
+    else {
+      this.ins("dcx", "b");
+      this.ins("mov", "a", "b");
+      this.ins("ora", "c");
+    }
+    this.ins("jnz", loop);
+  }
+  emitTailCall(e) {
+    if (e.kind !== "call" || !this.currentProc)
+      return false;
+    const sym = this.res.symOf.get(e);
+    if (sym?.kind !== "proc" || sym.proc !== this.currentProc)
+      return false;
+    this.emitSlotArgs(sym.proc, e.args, sym.sig.params.map((p) => p === "byte" ? "byte" : "word"), true);
+    this.ins("jmp", this.labels.ofProc(sym.proc));
+    return true;
   }
   emitPredeclared(s) {
     if (this.res.predeclared.get(s) === "TIME") {
@@ -4119,7 +4271,7 @@ class Codegen {
     }
     this.ins("daa");
   }
-  emitSlotArgs(proc, args, widths) {
+  emitSlotArgs(proc, args, widths, running = false) {
     const scope = this.res.scopeOf.get(proc);
     const store = (i) => {
       const slot = this.labels.ofSym(scope.lookupLocal(proc.params[i]));
@@ -4128,8 +4280,8 @@ class Codegen {
     const waiting = [];
     args.forEach((arg, i) => {
       this.evalValue(arg, widths[i]);
-      const reenters = args.slice(i + 1).some((a) => this.hasCall(a, proc));
-      if (reenters) {
+      const later = args.slice(i + 1);
+      if (later.some((a) => running && this.fold(a, "word") === null || this.hasCall(a, proc))) {
         this.ins("push", widths[i] === "byte" ? "psw" : "h");
         waiting.push(i);
       } else
@@ -5300,6 +5452,7 @@ class Codegen {
   }
 }
 var ASSUMED_ITERATIONS = 8;
+var INLINE_FRAME = 16;
 var RELATIONAL = new Set(["=", "<>", "<", ">", "<=", ">="]);
 var MIRRORED = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
 var BYTE_OPS = { "+": "add", "-": "sub", AND: "ana", OR: "ora", XOR: "xra" };
@@ -5326,6 +5479,19 @@ function usedPairs(code) {
     }
   }
   return pairs.filter((p) => used.has(p));
+}
+function sizeOf(t) {
+  switch (t.kind) {
+    case "byte":
+      return 1;
+    case "word":
+    case "address":
+      return 2;
+    case "array":
+      return t.size * (t.element === "byte" ? 1 : 2);
+    case "struct":
+      return t.stride * (t.count ?? 1);
+  }
 }
 function mulPlan(n, want) {
   const byHigh = want === "word" && (n & 255) === 0;
@@ -5356,7 +5522,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 08:47:03";
+var BUILD_TIME = "2026-12-28 09:07:25";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
