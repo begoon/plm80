@@ -1,6 +1,6 @@
 {
   "name": "plm80",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "PL/M-80 compiler for bare Intel 8080, emitting asm8-compatible assembly",
   "keywords": [
     "plm",
