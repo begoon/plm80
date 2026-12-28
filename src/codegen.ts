@@ -1967,6 +1967,13 @@ class Codegen {
 
     // -------- conditions --------
 
+    // Whether each side of a condition may be tested by itself.  A byte side
+    // of a word condition is computed as a word, which / and MOD depend on.
+    private splits(e: Extract<Expr, { kind: "bin" }>): boolean {
+        return this.widthOf(e) === "byte" ||
+            [e.lhs, e.rhs].every((side) => this.widthOf(side) === "word" || this.lowByteSuffices(side));
+    }
+
     // Jump to `target` if `e` is true (or, with when = false, if it is not).
     // As in Intel's compiler, that depends on the lowest bit alone.
     private condJump(e: Expr, target: string, when: boolean): void {
@@ -1985,7 +1992,7 @@ class Codegen {
             return;
         }
         if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") &&
-            !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
+            !this.hasCall(e.rhs) && !this.readsPort(e.rhs) && this.splits(e)) {
             // "a AND b" is false, and "a OR b" true, as soon as one side is.
             if ((e.op === "OR") === when) {
                 this.condJump(e.lhs, target, when);

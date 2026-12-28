@@ -1083,3 +1083,10 @@ describe("GO TO from a nested procedure to one around it", () => {
         expect(() => compile(VARS + src("L"))).toThrow(/would leave INTERRUPT procedure 'H'/);
     });
 });
+
+test("a quotient in a word condition is computed as a word", () => {
+    const vars = "DECLARE N BYTE, BIG ADDRESS; X = 255; N = 1; BIG = 256;";
+    expect(word(`${vars} R = 2; IF X / (-N) OR BIG THEN R = 1;`)).toBe(2);
+    expect(word(`${vars} R = 0; DO WHILE BIG OR X / (-N); R = 1; BIG = 0; X = 0; END;`)).toBe(0);
+    expect(word(`${vars} R = 2; IF X / (-N) OR N = 0 THEN R = 1;`)).toBe(1);
+});
