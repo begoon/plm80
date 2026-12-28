@@ -597,3 +597,87 @@ describe("ports", () => {
         expect([r.byte(Q), r.io]).toEqual([6, []]);
     });
 });
+
+describe("recursion", () => {
+    test("one procedure", () => {
+        expect(word(`FACT: PROCEDURE (N) ADDRESS REENTRANT; DECLARE N BYTE;
+            IF N = 0 THEN RETURN 1; RETURN N * FACT(N - 1); END FACT; R = FACT(8);`)).toBe(40320);
+        expect(word(`FIB: PROCEDURE (N) ADDRESS REENTRANT; DECLARE N ADDRESS;
+            IF N < 2 THEN RETURN N; RETURN FIB(N - 1) + FIB(N - 2); END FIB; R = FIB(15);`)).toBe(610);
+        expect(word(`ACK: PROCEDURE (M, N) ADDRESS REENTRANT; DECLARE M BYTE; DECLARE N ADDRESS;
+            IF M = 0 THEN RETURN N + 1; IF N = 0 THEN RETURN ACK(M - 1, 1);
+            RETURN ACK(M - 1, ACK(M, N - 1)); END ACK; R = ACK(2, 5);`)).toBe(13);
+    });
+    test("two procedures that call each other", () => {
+        expect(byte(`EVEN: PROCEDURE (N) BYTE REENTRANT; DECLARE N BYTE; IF N = 0 THEN RETURN 1; RETURN ODD(N - 1); END EVEN;
+            ODD: PROCEDURE (N) BYTE REENTRANT; DECLARE N BYTE; IF N = 0 THEN RETURN 0; RETURN EVEN(N - 1); END ODD;
+            Q = EVEN(30) * 10 + ODD(30);`)).toBe(10);
+    });
+    test("arguments that use the parameters they replace", () => {
+        expect(word(`P: PROCEDURE (N, A, B) ADDRESS REENTRANT; DECLARE N BYTE; DECLARE (A, B) ADDRESS;
+            IF N = 0 THEN RETURN A * 100 + B; RETURN P(N - 1, B, A + N); END P; R = P(3, 1, 2);`)).toBe(405);
+        expect(word(`P: PROCEDURE (N, A, B) REENTRANT; DECLARE N BYTE; DECLARE (A, B) ADDRESS;
+            IF N = 0 THEN DO; R = A * 100 + B; RETURN; END; CALL P(N - 1, B, A + N); R = R + A; END P;
+            CALL P(3, 1, 2);`)).toBe(405 + 4 + 2 + 1);
+    });
+    test("local variables of every size are saved, and nothing else", () => {
+        const sizes = [1, 2, 3, 8, 12, 13, 14, 15, 40, 252, 253, 254, 255, 300];
+        const shapes = [
+            ...sizes.map((n) => [`T(${n}) BYTE`, `DECLARE I ADDRESS;`, "T(I)", n] as const),
+            ["T(5) STRUCTURE (A BYTE, B BYTE)", "DECLARE I ADDRESS;", "T(I).B", 5] as const,
+        ];
+        for (const [decl, index, at, n] of shapes) {
+            // BUMP's counter comes right after P's variables, and changes while P runs.
+            const r = runPlm(`${VARS}
+                P: PROCEDURE (N) BYTE REENTRANT;
+                    ${index} DECLARE N BYTE; DECLARE ${decl};
+                    DO I = 0 TO ${n - 1}; ${at} = LOW(I) + N; END;
+                    CALL BUMP;
+                    IF N > 0 THEN DO; X = P(N - 1); W = W + X; END;
+                    DO I = 0 TO ${n - 1}; IF ${at} <> LOW(I + N) THEN Q = Q + 1; END;
+                    RETURN N;
+                END P;
+                BUMP: PROCEDURE; DECLARE C BYTE; C = C + 1; Y = C; END BUMP;
+                Q, W = 0; X = P(3); W = W + X; CALL BUMP; R = W * 10 + Y;`);
+            expect([decl, r.byte(Q), r.word(R)]).toEqual([decl, 0, 65]);
+        }
+    });
+    test("RETURN of a call to itself needs no stack", () => {
+        // 20000 activations would not fit in memory.
+        expect(word(`SUM: PROCEDURE (N, S) ADDRESS REENTRANT; DECLARE (N, S) ADDRESS;
+            IF N = 0 THEN RETURN S; RETURN SUM(N - 1, S + N); END SUM; R = SUM(20000, 0);`)).toBe((20000 * 20001 / 2) & 0xffff);
+    });
+    test("quicksort, with the loops' variables in memory across calls", () => {
+        const r = runPlm(`DECLARE A BYTE(60) AT (4000H); DECLARE I BYTE;
+            SORT: PROCEDURE (LO, HI) REENTRANT; DECLARE (LO, HI, I, J, P, T) BYTE;
+                IF LO >= HI THEN RETURN;
+                P = A(HI); I = LO;
+                DO J = LO TO HI - 1; IF A(J) < P THEN DO; T = A(I); A(I) = A(J); A(J) = T; I = I + 1; END; END;
+                T = A(I); A(I) = A(HI); A(HI) = T;
+                IF I > 0 THEN CALL SORT(LO, I - 1);
+                CALL SORT(I + 1, HI);
+            END SORT;
+            DO I = 0 TO LAST(A); A(I) = I * 91 + 17; END; CALL SORT(0, LAST(A));`);
+        expect([...r.mem.subarray(0x4000, 0x403c)]).toEqual(Array.from({ length: 60 }, (_, i) => (i * 91 + 17) & 255).sort((a, b) => a - b));
+    });
+    test("a loop that calls the procedure around it", () => {
+        // Leaves of a tree with 3 branches at each of 4 levels.
+        expect(word(`WALK: PROCEDURE (N) REENTRANT; DECLARE (N, K) BYTE;
+            IF N = 0 THEN DO; W = W + 1; RETURN; END; DO K = 1 TO 3; CALL WALK(N - 1); END; END WALK;
+            W = 0; CALL WALK(4); R = W;`)).toBe(81);
+        // With a shared counter the inner activations end the outer loops.
+        expect(word(`WALK: PROCEDURE (N) REENTRANT; DECLARE N BYTE;
+            DO X = 1 TO 3; W = W + X; END;
+            IF N > 0 THEN DO X = 1 TO 4; W = W + 1; CALL WALK(N - 1); END; END WALK;
+            W = 0; CALL WALK(1); R = W;`)).toBe(6 + 1 + 6);
+    });
+    test("an interrupt may call what it interrupts", () => {
+        const r = runPlm(`${VARS} DECLARE T ADDRESS;
+            MIX: PROCEDURE (A, B) ADDRESS REENTRANT; DECLARE (A, B, C) ADDRESS; C = A + B; RETURN C * 3 - A; END MIX;
+            H: PROCEDURE INTERRUPT 7; T = MIX(T, 7); END H;
+            W = 0; ENABLE; DO V = 1 TO 200; W = MIX(W, V); END; DISABLE; R = W;`, 5_000_000, { n: 7, gap: () => 23 });
+        let w = 0;
+        for (let v = 1; v <= 200; v++) w = ((w + v) * 3 - w) & 0xffff;
+        expect([r.word(R), r.interrupts > 200]).toEqual([w, true]);
+    });
+});

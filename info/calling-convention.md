@@ -76,13 +76,22 @@ The user supplies this shim; the compiler wires the call for them.
 `NAME: PROCEDURE INTERRUPT n;` (`n` = 0 to 7) has no parameters and no result, and cannot be called. It saves the register pairs it uses, or all of them if it calls anything, and ends with `ei / ret`. A `jmp` to it goes at `8 * n` unless `--no-vectors` is given. If the vectors lie at or above `--org`, the program begins with a jump over them.
 
 - Variables used both inside and outside an interrupt are never kept in registers.
-- A procedure with parameters or variables of its own cannot run both inside and outside an interrupt; the compiler rejects it, because an interrupt could overwrite them in mid-call. One without any can be shared.
+- A procedure with parameters or variables of its own cannot run both inside and outside an interrupt; the compiler rejects it, because an interrupt could overwrite them in mid-call. One without any can be shared, and so can a `REENTRANT` one.
 - `ENABLE` and `HALT` are rejected in anything an interrupt runs, so interrupts do not nest.
 - Reading or writing a `BYTE` or `ADDRESS` variable is a single instruction. Anything longer, such as `X = X + 1` on an `ADDRESS` or updating several variables together, can be interrupted half-way: put it between `DISABLE` and `ENABLE`.
 - External `AT` routines may not expect to be interrupted and called again; the compiler cannot check that.
 
+## `REENTRANT` procedures
+
+A `REENTRANT` procedure keeps its parameters and variables in the same static slots as any other. When a call might find the procedure already running, the caller pushes all of the procedure's slots, stores the arguments, makes the call, and pops the slots again, keeping the result in `A` or `HL`. That happens for calls inside a recursive cycle, and for calls made by anything an interrupt runs to a procedure that is also used outside it. Every other call, such as the first one from the main program, costs nothing extra.
+
+- Every procedure in a recursive cycle has to be `REENTRANT`.
+- Each saved word costs 53 clock cycles and 8 bytes of code; variables of more than 16 bytes in all are saved by a loop, at about 170 cycles a word. Keep large arrays out of recursive procedures.
+- `RETURN P(...)` inside `P` itself is compiled as a jump. It saves nothing and uses no stack.
+- Local variables have no defined value on entry, and cannot have `INITIAL`.
+- All activations keep a variable at the same address. A pointer to a local variable is therefore only good until the procedure runs again. The compiler rejects passing `.X` directly in such a call, but cannot follow a pointer that was stored first.
+- The stack is not checked. Each level takes two bytes for the return address plus the saved variables.
+
 ## Caveats / things to watch
 
-- **No recursion.** Parameters and locals are static slots, so a recursive call would overwrite the caller's frame. Sema rejects direct and mutual recursion. Lifting this requires a `REENTRANT` attribute and stack-allocated frames.
-- **Re-entry from interrupt.** Same hazard as above. The compiler rejects procedures where it could happen, except external ones.
 - **External callee clobbers our static slots.** The convention reserves `<proc>_<param>` slots for that procedure's params. A wild external routine that writes to arbitrary memory can still corrupt other variables — this is the user's problem, not ours.

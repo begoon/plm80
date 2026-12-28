@@ -116,21 +116,21 @@ test("relational expression is byte", () => {
     expect(res.typeOf.get(assign.value)).toEqual({ kind: "byte" });
 });
 
-test("direct recursion is rejected", () => {
+test("direct recursion needs REENTRANT", () => {
     expect(() => run(`
         FACT: PROCEDURE(N) BYTE;
             DECLARE N BYTE;
             IF N = 0 THEN RETURN 1;
             RETURN N * FACT(N - 1);
         END FACT;
-    `)).toThrow(/'FACT' calls itself; recursion needs REENTRANT/);
+    `)).toThrow(/'FACT' calls itself; declare it REENTRANT/);
 });
 
-test("mutual recursion is rejected", () => {
+test("mutual recursion needs REENTRANT", () => {
     expect(() => run(`
         PING: PROCEDURE; CALL PONG; END PING;
         PONG: PROCEDURE; CALL PING; END PONG;
-    `)).toThrow(/'PING' calls itself through 'PONG'/);
+    `)).toThrow(/'PONG' calls itself through 'PING'/);
 });
 
 test("duplicate labels in one procedure are rejected", () => {
@@ -200,6 +200,7 @@ test("procedures and interrupts must not disturb each other", () => {
     const add = `DECLARE G BYTE; ADD: PROCEDURE (N); DECLARE N BYTE; G = G + N; END ADD;`;
     expect(() => run(`${add} ${tick("CALL ADD(1);")} CALL ADD(2);`)).toThrow(/both inside and outside an interrupt/);
     expect(() => run(`${add} ${tick("CALL ADD(1);")} G = 2;`)).not.toThrow();
+    expect(() => run(`${add.replace("(N)", "(N) REENTRANT")} ${tick("CALL ADD(1);")} CALL ADD(2);`)).not.toThrow();
     // Without parameters or variables of its own it can be shared.
     expect(() => run(`DECLARE G BYTE; INC: PROCEDURE; G = G + 1; END INC; ${tick("CALL INC;")} CALL INC;`)).not.toThrow();
     // So can an external routine that takes its arguments in registers.
@@ -225,4 +226,22 @@ test("predeclared procedures check their arguments", () => {
     expect(() => run(`${d} CALL MOVE(1, .A);`)).toThrow(/takes 3 arguments, got 2/);
     expect(() => run(`${d} CALL DEC(1);`)).toThrow(/undefined procedure/);
     expect(() => run(`${d} X = TIME(1);`)).toThrow(/undefined identifier/);
+});
+
+test("REENTRANT procedures", () => {
+    const p = (body: string, attrs = "REENTRANT") => `DECLARE G BYTE; P: PROCEDURE (N) ${attrs}; DECLARE N BYTE; ${body} END P;`;
+    expect(() => run(p("CALL P(N - 1);"))).not.toThrow();
+    // Every procedure of the cycle has to be REENTRANT.
+    const q = (attrs: string) => `Q: PROCEDURE ${attrs}; CALL P(1); END Q;`;
+    expect(() => run(p("CALL Q;") + q("REENTRANT"))).not.toThrow();
+    expect(() => run(p("CALL Q;") + q(""))).toThrow(/'Q' calls itself through 'P'/);
+    expect(() => run(p("CALL Q;", "") + q("REENTRANT"))).toThrow(/'P' calls itself through 'Q'/);
+    expect(() => run(p("DECLARE X BYTE INITIAL(1);"))).toThrow(/cannot have INITIAL/);
+
+    // The address of a variable means another variable in the next activation.
+    const w = "PUT: PROCEDURE (A) ADDRESS; DECLARE A ADDRESS; RETURN A; END PUT;";
+    const r = (arg: string) => `${w} DECLARE G BYTE; R: PROCEDURE (A) REENTRANT; DECLARE A ADDRESS; DECLARE X BYTE; ${arg} END R;`;
+    expect(() => run(r("CALL R(.X);"))).toThrow(/cannot pass the address of 'X'/);
+    expect(() => run(r("CALL R(PUT(.A) + 1);"))).toThrow(/cannot pass the address of 'A'/);
+    expect(() => run(r("CALL R(.G); A = PUT(.X);"))).not.toThrow();
 });

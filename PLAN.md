@@ -16,7 +16,7 @@ Correctness first, then speed and size. Ticked items are done.
 - [x] `AT` variables declared inside a procedure get their address
 - [x] Every symbol gets a unique asm label (labels, locals, runtime helpers)
 - [x] `$` inside identifiers and numbers is ignored; malformed numbers are errors
-- [x] Recursion is a compile error until `REENTRANT` exists
+- [x] Recursion is a compile error without `REENTRANT`
 
 ## 2. Faster, smaller code
 
@@ -44,6 +44,7 @@ Correctness first, then speed and size. Ticked items are done.
 
 - [x] `BASED` variables
 - [x] `LENGTH`, `LAST`, `SIZE`, `DEC`, `MOVE`, `TIME`, `INPUT`, `OUTPUT`
+- [x] `REENTRANT` procedures and recursion
 - [x] `INTERRUPT n` procedures, `ENABLE`, `DISABLE`, `HALT`
 - [x] `STRUCTURE`, address of elements and members, sizes before the type
 

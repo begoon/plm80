@@ -1,7 +1,7 @@
 import type { Pos } from "./token.ts";
-import type {
-    AssignStmt, CallStmt, CpuStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
-    Program, Stmt,
+import {
+    nodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type Item, type LValue, type Member,
+    type MemberRef, type PlmType, type Proc, type Program, type Stmt,
 } from "./ast.ts";
 
 export type ScalarKind = "byte" | "word" | "address";
@@ -108,7 +108,7 @@ class Analyzer {
     program(p: Program): void {
         this.hoistDecls(p.items, this.res.global, "global");
         for (const item of p.items) this.walkItem(item, this.res.global);
-        this.rejectRecursion();
+        this.checkRecursion(p);
         this.checkInterrupts(p);
     }
 
@@ -145,10 +145,10 @@ class Analyzer {
                 );
             }
             const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
-            if (own && outsideInterrupt.has(proc)) {
+            if (own && !proc.reentrant && outsideInterrupt.has(proc)) {
                 throw new SemaError(
                     `procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` +
-                    `its parameters and variables in mid-call; use a separate copy for the interrupt`,
+                    `its parameters and variables in mid-call; declare it REENTRANT`,
                     proc.pos,
                 );
             }
@@ -165,17 +165,42 @@ class Analyzer {
     }
 
     // Parameters and locals are static, so a recursive call would overwrite
-    // the caller's own variables.
-    private rejectRecursion(): void {
+    // the caller's own variables unless codegen saves them (see `reenters`).
+    private checkRecursion(p: Program): void {
         for (const [caller, edges] of this.res.calls) {
             if (!caller) continue;
             for (const [callee, pos] of edges) {
-                if (!canReach(this.res, callee, caller)) continue;
-                const how = callee === caller ? "" : ` through '${callee.name}'`;
-                throw new SemaError(
-                    `procedure '${caller.name}' calls itself${how}; recursion needs REENTRANT, which is not supported`,
-                    pos,
-                );
+                if (callee.reentrant || !canReach(this.res, callee, caller)) continue;
+                const how = callee === caller ? "" : ` through '${caller.name}'`;
+                throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
+            }
+        }
+        for (const proc of p.items) if (proc.kind === "proc" && proc.reentrant) this.checkReentrant(proc);
+    }
+
+    // All activations of a procedure keep their variables at the same address,
+    // each while it is the innermost one.  So a pointer to a variable must not
+    // be handed to a further activation, where it would mean another variable.
+    private checkReentrant(proc: Proc): void {
+        const own = new Set<Decl>(proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined) as Decl[]);
+        for (const d of own) {
+            if (d.initial) throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+        }
+        const scope = this.res.scopeOf.get(proc)!;
+        for (const node of nodes(proc.body)) {
+            if (node.kind !== "call") continue;
+            const call = node as CallStmt;
+            const callee = scope.lookup(call.name);
+            if (callee?.kind !== "proc" || !canReach(this.res, callee.proc, proc)) continue;
+            for (const arg of nodes(call.args)) {
+                if (arg.kind !== "addrOf") continue;
+                const sym = this.res.symOf.get(arg as Expr);
+                if ((sym?.kind === "var" || sym?.kind === "param") && own.has(sym.decl)) {
+                    throw new SemaError(
+                        `cannot pass the address of '${sym.decl.name}' to a call that runs '${proc.name}' again; use a global variable`,
+                        (arg as Expr).pos,
+                    );
+                }
             }
         }
     }
@@ -642,6 +667,13 @@ class Analyzer {
             }
         }
     }
+}
+
+// When `caller` calls `callee`, could the callee already be running?  Then its
+// variables have to be saved around the call.
+export function reenters(res: Resolution, caller: Proc | null, callee: Proc): boolean {
+    if (!callee.reentrant || !caller) return false;
+    return canReach(res, callee, caller) || (res.inInterrupt.has(caller) && res.outsideInterrupt.has(callee));
 }
 
 // True if calling `from` can end up running `to` (a procedure reaches itself).

@@ -425,3 +425,116 @@ test(`${CASES} random programs match the reference interpreter`, () => {
     }
     expect(checked).toBeGreaterThan(CASES / 3);
 }, 120_000);
+
+/*  Random procedures that call themselves and each other.  A frame here is
+    a JS object, so the interpreter gets recursion right by construction.   */
+
+type Frame = { D: number; A: number; B: number; L: number; M: number; K: number; T: number[] };
+type Calc = { text: string; width: Width; eval(f: Frame, want: Width): number };
+type Act = { text: string; run(f: Frame): number | undefined };      // a number is a RETURN
+
+const RETURNS: readonly Width[] = [16, 8, 16];
+
+test(`${CASES} random recursive programs match the reference interpreter`, () => {
+    const rand = rng(SEED + 2000);
+    const pick = <T>(xs: readonly T[]): T => xs[rand(xs.length)]!;
+    let calls = 0;
+    const procs: ((d: number, a: number, b: number) => number)[] = [];
+
+    const calc = (depth: number, canCall: boolean): Calc => {
+        const kind = depth === 0 ? rand(4) : rand(9);
+        if (kind === 0) { const v = pick([0, 1, 3, 200, 300]); return { text: String(v), width: v > 255 ? 16 : 8, eval: (_, w) => mask(v, w) }; }
+        if (kind === 1) { const n = pick(["D", "B", "M"] as const); return { text: n, width: 8, eval: (f) => f[n] }; }
+        if (kind === 2) { const n = pick(["A", "L"] as const); return { text: n, width: 16, eval: (f, w) => mask(f[n], w) }; }
+        if (kind === 3) return { text: "T(M AND 1)", width: 8, eval: (f) => f.T[f.M & 1]! };
+        if (kind === 4 && canCall) return call(depth - 1);
+        const x = calc(depth - 1, canCall), y = calc(depth - 1, canCall), op = pick(["+", "-", "XOR", "*"]);
+        const width: Width = x.width === 16 || y.width === 16 ? 16 : 8;
+        return {
+            text: `(${x.text} ${op} ${y.text})`, width,
+            eval: (f, w) => {
+                const at: Width = w === 16 || width === 16 ? 16 : 8, p = x.eval(f, at), q = y.eval(f, at);
+                return mask(op === "+" ? p + q : op === "-" ? p - q : op === "XOR" ? p ^ q : Math.imul(p, q), w);
+            },
+        };
+    };
+    const call = (depth: number): Calc => {
+        const n = rand(RETURNS.length), a = calc(depth > 0 ? 1 : 0, depth > 0), b = calc(depth > 0 ? 1 : 0, false);
+        return {
+            text: `P${n}(D - 1, ${/^\d+$/.test(a.text) ? `0 + ${a.text}` : a.text}, 0 + ${b.text})`, width: RETURNS[n]!,
+            eval: (f, w) => mask(procs[n]!(f.D - 1, a.eval(f, 16), b.eval(f, 8)), w),
+        };
+    };
+    const act = (width: Width, nested: boolean): Act => {
+        const e = calc(1 + rand(2), true);
+        switch (rand(nested ? 5 : 7)) {
+            case 0: return { text: `L = ${e.text};`, run: (f) => { f.L = e.eval(f, 16); return undefined; } };
+            case 1: return { text: `M = 0 + ${e.text};`, run: (f) => { f.M = e.eval(f, 8); return undefined; } };
+            case 2: return { text: `T(D AND 1) = 0 + ${e.text};`, run: (f) => { const v = e.eval(f, 8); f.T[f.D & 1] = v; return undefined; } };
+            case 3: return { text: `A = A + ${e.text};`, run: (f) => { const a = f.A; f.A = mask(a + e.eval(f, 16), 16); return undefined; } };
+            case 4: {
+                const c = calc(1, false);
+                return { text: `IF ${c.text} > 100 THEN RETURN 0 + ${e.text};`, run: (f) => c.eval(f, c.width) > 100 ? e.eval(f, width) : undefined };
+            }
+            default: {
+                const n = rand(3), steps = [act(width, true), act(width, true)];
+                return {
+                    text: `DO K = 0 TO ${n}; ${steps.map((s) => s.text).join(" ")} L = L + K; END;`,
+                    run: (f) => {
+                        for (f.K = 0; f.K <= n; f.K++) {
+                            for (const s of steps) { const v = s.run(f); if (v !== undefined) return v; }
+                            f.L = mask(f.L + f.K, 16);
+                        }
+                        return undefined;
+                    },
+                };
+            }
+        }
+    };
+
+    let checked = 0;
+    for (let n = 0; n < CASES / 3; n++) {
+        const source = RETURNS.map((width, i) => {
+            const size = pick([2, 3, 9, 20, 300]);
+            const steps = Array.from({ length: 1 + rand(3) }, () => act(width, false)), last = rand(3) === 0 ? call(1) : calc(2, true);
+            procs[i] = (d, a, b) => {
+                if (++calls > 3000) throw new Error("too many calls");
+                if (d === 0) return mask(a + b, width);
+                const f: Frame = { D: d, A: a, B: b, L: 1, M: 2, K: 0, T: [3, 4] };
+                for (const s of steps) { const v = s.run(f); if (v !== undefined) return v; }
+                return last.eval(f, width);
+            };
+            const type = width === 16 ? "ADDRESS" : "BYTE";
+            return `P${i}: PROCEDURE (D, A, B) ${type} REENTRANT; DECLARE (D, B) BYTE; DECLARE A ADDRESS;
+                DECLARE L ADDRESS; DECLARE (M, K) BYTE; DECLARE T BYTE(${size});
+                IF D = 0 THEN RETURN 0 + A + B; L = 1; M = 2; T(0) = 3; T(1) = 4;
+                ${steps.map((s) => s.text).join("\n")} RETURN ${/^\d+$/.test(last.text) ? "0 + " : ""}${last.text}; END P${i};`;
+        }).join("\n");
+        const depth = 1 + rand(3), a = rand(65536), b = rand(256);
+        calls = 0;
+        let want: number[];
+        try { want = RETURNS.map((_, i) => procs[i]!(depth, a, b)); } catch { continue; }
+        checked++;
+        const main = `DECLARE R ADDRESS(3) AT (0E000H); ${RETURNS.map((_, i) => `R(${i}) = P${i}(${depth}, ${a}, ${b});`).join(" ")}`;
+        const handler = `DECLARE H ADDRESS; TICK: PROCEDURE INTERRUPT 7; H = P0(1, H, 3) + P1(1, H, 5); END TICK;`;
+        let cycles = 0;
+        const attempt = (src: string, interrupts?: Interrupts): unknown => {
+            try {
+                const r = runPlm(src, 200_000_000, interrupts);
+                cycles = r.cycles;
+                return RETURNS.map((_, i) => r.word(0xe000 + 2 * i));
+            } catch (err) { return String(err); }
+        };
+        const where = `recursive ${n}:\n${source}\n${main}`;
+        expect([where, attempt(source + main)]).toEqual([where, want]);
+        if (rand(3) === 0) {
+            // Sharing the procedures makes them slower, and the handler may run
+            // far longer than the gap, so aim for some 100 interrupts.
+            expect([where, attempt(source + handler + main)]).toEqual([where, want]);
+            const gap = 1 + Math.floor(cycles / 100);
+            const under = attempt(`${source}${handler} ENABLE; ${main}`, { n: 7, gap: () => gap + rand(gap) });
+            expect([`${where}\nwith interrupts`, under]).toEqual([`${where}\nwith interrupts`, want]);
+        }
+    }
+    expect(checked).toBeGreaterThan(CASES / 6);
+}, 120_000);

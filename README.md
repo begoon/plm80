@@ -25,7 +25,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | --- | --- |
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
 | Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
-| Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;` |
+| Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
 | Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `INPUT(port)` |
 | Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution |
@@ -34,7 +34,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- Nested procedures, `REENTRANT`.
+- Nested procedures.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
 - Built-ins: `DOUBLE`, `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `MEMORY`, `STACKPTR`, and `PLUS` / `MINUS`.
@@ -103,6 +103,7 @@ Each program in `docs/examples/` is a complete source you can build and run, and
 | [`docs/examples/literally.plm`](docs/examples/literally.plm) | `LITERALLY` macros for named constants: monitor vectors, loop bound, byte literals. |
 | [`docs/examples/strlen.plm`](docs/examples/strlen.plm) | C-like strlen accepting any string address — walks it with a `BASED` variable. |
 | [`docs/examples/list.plm`](docs/examples/list.plm) | Linked list: array of `STRUCTURE` walked through a `BASED` structure. |
+| [`docs/examples/hanoi.plm`](docs/examples/hanoi.plm) | Towers of Hanoi with a recursive `REENTRANT` procedure. |
 | [`docs/examples/videomem.plm`](docs/examples/videomem.plm) | Direct writes to Radio-86RK video RAM at `76D0h` — fills all 78×30 cells with a rolling byte counter, no monitor calls. |
 | [`docs/examples/greeting.plm`](docs/examples/greeting.plm) | End-to-end demo: banner, number sequence, sum, halt — all via monitor routines. |
 
@@ -223,7 +224,7 @@ source.plm
 Design choices worth calling out:
 
 - **No AST rewriting.** The semantic analyzer produces a side table (`symOf`, `typeOf`, `sigOf`, `scopeOf`, `global`) via `Map`s keyed by AST node identity. Codegen consults it. The AST itself stays a plain data tree, which keeps each stage focused and makes it cheap to add new analyses later.
-- **Static allocation model.** All variables — globals, locals, parameters — get a labeled `ds` / `db` / `dw` slot. No stack frames, no frame pointer. This matches PL/M-80's default (non-`REENTRANT`) semantics and produces very small binaries, at the cost of no recursion.
+- **Static allocation model.** All variables — globals, locals, parameters — get a labeled `ds` / `db` / `dw` slot. No stack frames, no frame pointer. This produces very small binaries. A `REENTRANT` procedure works the same way; only a call that may find it already running saves its variables on the stack and restores them afterwards.
 - **Typed expression codegen.** Expressions evaluate into `A` when the target type is byte, `HL` when word/address. Constants and variables are used in place; other intermediates wait in `B`/`C` or on the 8080 stack. Conditions jump directly on CPU flags.
 - **Loop variables in registers.** A loop keeps the variable that saves most in `C` or `BC`, and an inner loop may borrow the register from an outer one. The variable's memory is updated when the loop ends, unless it is a counter that nothing uses outside its own loops. Variables declared `AT`, or whose address is taken, always stay in memory.
 - **Peephole pass.** Codegen emits instruction objects, not text, so a final pass can thread jumps, turn `call` + `ret` into `jmp`, and drop redundant loads.
@@ -272,6 +273,7 @@ plm-80/
 │     ├─ literally.plm
 │     ├─ strlen.plm
 │     ├─ list.plm
+│     ├─ hanoi.plm
 │     ├─ videomem.plm
 │     └─ greeting.plm
 ├─ info/                      # long-form reference (rendered on GitHub)
@@ -294,13 +296,12 @@ Rough ordering, highest leverage first within each group.
 
 ### Language features
 
-1. **`REENTRANT` — stack frames, recursion.** Requires refactoring every storage-access site in codegen to route through a helper that switches between static-slot and SP-relative addressing. Naive "callee-saves" does not work for genuine recursion. Unblocks every program that recurses or needs re-entrant ISRs.
-2. **Nested procedures.** Shares frame-management machinery with `REENTRANT`; cheaper to land after that.
-3. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
-4. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-5. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
-6. **Remaining built-ins.** `DOUBLE`, shifts through carry and the CPU flags.
-7. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
+1. **Nested procedures.**
+2. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
+3. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
+4. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
+5. **Remaining built-ins.** `DOUBLE`, shifts through carry and the CPU flags.
+6. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 
 ### Tooling and quality
 

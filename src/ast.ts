@@ -35,6 +35,7 @@ export type Proc = {
     body: Item[];
     at?: number;
     regs?: ParamReg[];
+    reentrant?: boolean;    // may be called while it is already running
     interrupt?: number;     // 0..7: runs when this interrupt arrives
     pos: Pos;
 };
@@ -114,3 +115,12 @@ export type BinOp =
     | "=" | "<>" | "<" | ">" | "<=" | ">=";
 
 export type UnOp = "NOT" | "-" | "+";
+
+export type Node = { kind: string };
+
+// Every tree node under `x`, itself included.
+export function* nodes(x: unknown): Generator<Node> {
+    if (typeof x !== "object" || x === null) return;
+    if (!Array.isArray(x) && typeof (x as Stmt).kind === "string") yield x as Node;
+    for (const [key, value] of Object.entries(x)) if (key !== "pos") yield* nodes(value);
+}

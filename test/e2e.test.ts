@@ -173,3 +173,8 @@ test("list.plm: walks a linked list of structures", () => {
     const out = runUnderRk86(compileToBin("docs/examples/list.plm"));
     expect(out).toMatch(/ONE=01 TWO=02 SIX=06/);
 }, 20_000);
+
+test("hanoi.plm: a recursive procedure", () => {
+    const out = runUnderRk86(compileToBin("docs/examples/hanoi.plm"));
+    expect(out).toMatch(/AC AB CB AC BA BC AC/);
+}, 20_000);

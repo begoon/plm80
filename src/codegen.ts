@@ -1,14 +1,14 @@
 import type { Pos } from "./token.ts";
-import type {
-    AssignStmt, BinOp, CallStmt, CaseStmt, Decl, Expr, IfStmt, Item, IterStmt, LValue, ParamReg, PlmType, Proc,
-    Program, Stmt, WhileStmt,
+import {
+    nodes, type AssignStmt, type BinOp, type CallStmt, type CaseStmt, type Decl, type Expr, type IfStmt, type Item,
+    type IterStmt, type LValue, type ParamReg, type PlmType, type Proc, type Program, type Stmt, type WhileStmt,
 } from "./ast.ts";
 import { cost, format, op, parseAsm, type Line } from "./asm.ts";
 import { Labels } from "./labels.ts";
-import { canReach, type Resolution, type Sym } from "./sema.ts";
+import { canReach, reenters, type Resolution, type Sym } from "./sema.ts";
 import { peephole } from "./peephole.ts";
 import { RUNTIME, RUNTIME_NEEDS } from "./runtime.ts";
-import { nodes, Usage, type LoopUsage } from "./usage.ts";
+import { Usage, type LoopUsage } from "./usage.ts";
 
 export type CodegenOptions = {
     origin?: number;
@@ -309,6 +309,7 @@ class Codegen {
                 return;
             case "return":
                 this.spill();
+                if (s.value && this.emitTailCall(s.value)) return;
                 if (s.value) this.evalValue(s.value, this.procReturnType());
                 if (this.interruptEnd) this.ins("jmp", this.interruptEnd);
                 else this.ins("ret");
@@ -771,10 +772,110 @@ class Codegen {
         const proc = sym.proc;
         const widths = sym.sig.params.map((p): Width => p === "byte" ? "byte" : "word");
         if (this.reg) this.ins("push", "b");
+        const frame = reenters(this.res, this.currentProc, proc) ? this.frameOf(proc) : null;
+        if (frame) this.saveFrame(frame);
         if (proc.regs) this.emitRegArgs(args, widths, proc.regs, pos);
-        else this.emitSlotArgs(proc, args, widths);
+        else this.emitSlotArgs(proc, args, widths, frame !== null);
         this.ins("call", this.labels.ofProc(proc));
+        if (frame) this.restoreFrame(frame, proc.returnType);
         if (this.reg) this.ins("pop", "b");
+    }
+
+    // The memory of a procedure's own variables, which emitData lays out in one piece.
+    private frameOf(proc: Proc): Frame | null {
+        const own = proc.body.filter((it): it is Decl => it.kind === "decl" && it.at === undefined && it.based === undefined);
+        if (own.length === 0) return null;
+        return { label: this.labels.ofDecl(own[0]!), size: own.reduce((n, d) => n + sizeOf(d.type), 0) };
+    }
+
+    // Offsets of the words that cover a small frame; the last two may overlap.
+    private frameWords({ size }: Frame): number[] {
+        const at: number[] = [];
+        for (let i = 0; i + 1 < size; i += 2) at.push(i);
+        if (size % 2 === 1) at.push(size - 2);
+        return at;
+    }
+
+    // Push a frame.  Larger ones go byte by byte: PUSH PSW and INX SP leave
+    // just A on the stack.
+    private saveFrame(frame: Frame): void {
+        const { label, size } = frame;
+        if (size === 1) {
+            this.ins("lda", label);
+            this.ins("push", "psw");
+        } else if (size <= INLINE_FRAME) {
+            for (const i of this.frameWords(frame)) {
+                this.ins("lhld", offset(label, i));
+                this.ins("push", "h");
+            }
+        } else {
+            this.ins("lxi", "h", label);
+            this.repeat(size, "save", () => {
+                this.ins("mov", "a", "m");
+                this.ins("push", "psw");
+                this.ins("inx", "sp");
+                this.ins("inx", "h");
+            });
+        }
+    }
+
+    // Pop a frame, keeping the result that is in A or HL.
+    private restoreFrame(frame: Frame, result: Proc["returnType"]): void {
+        const { label, size } = frame;
+        if (size === 1) {
+            this.ins("pop", "d");
+            this.ins("mov", "e", "a");
+            this.ins("mov", "a", "d");
+            this.ins("sta", label);
+            this.ins("mov", "a", "e");
+            return;
+        }
+        const wide = result === "word" || result === "address";
+        if (wide) this.ins("xchg");
+        if (size <= INLINE_FRAME) {
+            for (const i of this.frameWords(frame).reverse()) {
+                this.ins("pop", "h");
+                this.ins("shld", offset(label, i));
+            }
+        } else {
+            if (result === "byte") this.ins("mov", "e", "a");
+            this.ins("lxi", "h", offset(label, size - 1));
+            this.repeat(size, "restore", () => {
+                this.ins("dcx", "sp");
+                this.ins("pop", "psw");
+                this.ins("mov", "m", "a");
+                this.ins("dcx", "h");
+            });
+            if (result === "byte") this.ins("mov", "a", "e");
+        }
+        if (wide) this.ins("xchg");
+    }
+
+    // Run `body` n times, counting in B or BC.
+    private repeat(n: number, hint: string, body: () => void): void {
+        const loop = this.fresh(hint);
+        if (n <= 256) this.ins("mvi", "b", hex8(n));
+        else this.ins("lxi", "b", hex16(n));
+        this.label(loop);
+        body();
+        if (n <= 256) this.ins("dcr", "b");
+        else {
+            this.ins("dcx", "b");
+            this.ins("mov", "a", "b");
+            this.ins("ora", "c");
+        }
+        this.ins("jnz", loop);
+    }
+
+    // RETURN SELF(...): this activation is over once the arguments are known,
+    // so its variables need no saving, and the call becomes a jump.
+    private emitTailCall(e: Expr): boolean {
+        if (e.kind !== "call" || !this.currentProc) return false;
+        const sym = this.res.symOf.get(e);
+        if (sym?.kind !== "proc" || sym.proc !== this.currentProc) return false;
+        this.emitSlotArgs(sym.proc, e.args, sym.sig.params.map((p) => p === "byte" ? "byte" : "word"), true);
+        this.ins("jmp", this.labels.ofProc(sym.proc));
+        return true;
     }
 
     // CALL MOVE(count, source, destination) and CALL TIME(n).
@@ -812,7 +913,8 @@ class Codegen {
 
     // Arguments go to the callee's static slots.  When a later argument calls
     // back into the callee, the earlier values wait on the stack instead.
-    private emitSlotArgs(proc: Proc, args: Expr[], widths: Width[]): void {
+    // So do they if the callee is `running`: later arguments may use its slots.
+    private emitSlotArgs(proc: Proc, args: Expr[], widths: Width[], running = false): void {
         const scope = this.res.scopeOf.get(proc)!;
         const store = (i: number): void => {
             const slot = this.labels.ofSym(scope.lookupLocal(proc.params[i]!)!);
@@ -821,8 +923,8 @@ class Codegen {
         const waiting: number[] = [];
         args.forEach((arg, i) => {
             this.evalValue(arg, widths[i]!);
-            const reenters = args.slice(i + 1).some((a) => this.hasCall(a, proc));
-            if (reenters) {
+            const later = args.slice(i + 1);
+            if (later.some((a) => (running && this.fold(a, "word") === null) || this.hasCall(a, proc))) {
                 this.ins("push", widths[i] === "byte" ? "psw" : "h");
                 waiting.push(i);
             } else store(i);
@@ -1878,6 +1980,10 @@ type ShiftName = "SHR" | "SHL" | "ROR" | "ROL";
 // How often a loop is taken to run when weighing its body against its set-up.
 const ASSUMED_ITERATIONS = 8;
 
+// Frames up to this many bytes are saved without a loop.
+const INLINE_FRAME = 16;
+
+type Frame = { label: string; size: number };
 type Pair = "hl" | "de" | "bc";
 type LoopCode = {
     stmt: Stmt;
@@ -1915,6 +2021,15 @@ function usedPairs(code: Line[]): string[] {
         }
     }
     return pairs.filter((p) => used.has(p));
+}
+
+function sizeOf(t: PlmType): number {
+    switch (t.kind) {
+        case "byte": return 1;
+        case "word": case "address": return 2;
+        case "array": return t.size * (t.element === "byte" ? 1 : 2);
+        case "struct": return t.stride * (t.count ?? 1);
+    }
 }
 
 // Binary digits of n after the leading one: each is a doubling, each 1 an addition.

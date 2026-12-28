@@ -100,8 +100,12 @@ class Parser {
         let at: number | undefined;
         let regs: import("./ast.ts").ParamReg[] | undefined;
         let interrupt: number | undefined;
-        while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT")) {
-            if (this.isKw("INTERRUPT")) {
+        let reentrant = false;
+        while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT") || this.isKw("REENTRANT")) {
+            if (this.isKw("REENTRANT")) {
+                this.eatKw("REENTRANT");
+                reentrant = true;
+            } else if (this.isKw("INTERRUPT")) {
                 const kw = this.eatKw("INTERRUPT");
                 if (interrupt !== undefined) throw new ParseError(`duplicate INTERRUPT`, kw.pos);
                 const t = this.at();
@@ -156,6 +160,9 @@ class Parser {
         if (interrupt !== undefined && (params.length > 0 || returnType || at !== undefined)) {
             throw new ParseError(`INTERRUPT procedure ${nameTok.text} cannot have parameters, a type, AT or REGS`, nameTok.pos);
         }
+        if (reentrant && (interrupt !== undefined || at !== undefined)) {
+            throw new ParseError(`REENTRANT cannot be combined with INTERRUPT or AT on procedure ${nameTok.text}`, nameTok.pos);
+        }
         const proc: Proc = {
             kind: "proc",
             name: nameTok.text,
@@ -167,6 +174,7 @@ class Parser {
         if (at !== undefined) proc.at = at;
         if (regs !== undefined) proc.regs = regs;
         if (interrupt !== undefined) proc.interrupt = interrupt;
+        if (reentrant) proc.reentrant = true;
         return proc;
     }
 

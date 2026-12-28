@@ -1,11 +1,9 @@
-import type { Decl, Item, LValue, Proc, Program, Stmt } from "./ast.ts";
+import { nodes, type Decl, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
 import { canReach, type Resolution, type Scope, type Sym } from "./sema.ts";
 
 /*  Which variables a piece of the program reads and writes, including
     through the procedures it calls.  Codegen asks this before it keeps a
     variable in a register for the length of a loop.                     */
-
-export type Node = { kind: string };
 
 export type LoopUsage = {
     labels: boolean;        // has labels, so it could be entered by a jump
@@ -33,6 +31,11 @@ export class Usage {
         for (const [proc, scope] of res.scopeOf) this.findCounters(proc.body, scope);
         for (const [proc, scope] of res.scopeOf) this.byProc.set(proc, this.direct(proc.body, scope).touched);
         this.findShared(program);
+        // A variable outside a procedure that calls itself is seen by every
+        // activation, so the end of a loop in one does not end its use.
+        for (const [proc, decls] of this.byProc) {
+            if (proc.reentrant) for (const d of decls) if (!proc.body.includes(d)) this.outlives.add(d);
+        }
     }
 
     private findShared(program: Program): void {
@@ -135,11 +138,4 @@ export class Usage {
     private declOf(sym: Sym | undefined): Decl | undefined {
         return sym?.kind === "var" || sym?.kind === "param" ? sym.decl : undefined;
     }
-}
-
-// Every tree node under `x`, itself included.
-export function* nodes(x: unknown): Generator<Node> {
-    if (typeof x !== "object" || x === null) return;
-    if (!Array.isArray(x) && typeof (x as Stmt).kind === "string") yield x as Node;
-    for (const [key, value] of Object.entries(x)) if (key !== "pos") yield* nodes(value);
 }

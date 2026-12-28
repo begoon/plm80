@@ -1,0 +1,22 @@
+/*  Towers of Hanoi: a REENTRANT procedure that calls itself.
+
+    To move N discs, move N - 1 out of the way, move the largest, and put
+    the N - 1 back on top of it.
+
+    Program: prints the moves for three discs.
+             "AC AB CB AC BA BC AC"
+*/
+
+PUTC: PROCEDURE (CH) REGS(C) AT (0F809H); DECLARE CH BYTE; END PUTC;
+
+MOVE$DISCS: PROCEDURE (N, FROM, DEST, SPARE) REENTRANT;
+    DECLARE (N, FROM, DEST, SPARE) BYTE;
+    IF N = 0 THEN RETURN;
+    CALL MOVE$DISCS(N - 1, FROM, SPARE, DEST);
+    CALL PUTC(FROM);
+    CALL PUTC(DEST);
+    CALL PUTC(20H);
+    CALL MOVE$DISCS(N - 1, SPARE, DEST, FROM);
+END MOVE$DISCS;
+
+CALL MOVE$DISCS(3, 41H, 43H, 42H);

@@ -10,6 +10,7 @@ window.plm80Examples = [
     { name: "literally", filename: "literally.plm" },
     { name: "strlen", filename: "strlen.plm" },
     { name: "list", filename: "list.plm" },
+    { name: "hanoi", filename: "hanoi.plm" },
     { name: "videomem", filename: "videomem.plm" },
     { name: "greeting", filename: "greeting.plm" },
 ];

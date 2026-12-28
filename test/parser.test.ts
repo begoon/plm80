@@ -135,6 +135,14 @@ test("malformed and oversized numbers are rejected", () => {
     }
 });
 
+test("REENTRANT procedures", () => {
+    const proc = (attrs: string) => parse(tokenize(`T: PROCEDURE ${attrs}; END T;`)).items[0];
+    expect(proc("BYTE REENTRANT")).toMatchObject({ kind: "proc", reentrant: true, returnType: "byte" });
+    expect(proc("BYTE")).not.toHaveProperty("reentrant");
+    expect(() => proc("REENTRANT INTERRUPT 1")).toThrow(ParseError);
+    expect(() => proc("REENTRANT AT (100H)")).toThrow(ParseError);
+});
+
 test("INTERRUPT procedures", () => {
     const proc = (attrs: string) => parse(tokenize(`T: PROCEDURE ${attrs}; END T;`)).items[0];
     expect(proc("INTERRUPT 7")).toMatchObject({ kind: "proc", interrupt: 7 });
