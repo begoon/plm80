@@ -200,6 +200,7 @@ function isSafe(e: Node): boolean {
 /*  Whole programs: statements run on the simulator and on this
     interpreter, then every variable is compared.                       */
 
+let labels = 0;     // for unique GOTO targets
 type Step = { text: string; run(): void };
 
 const B_NAMES = ["X", "Y", "Z"] as const, W_NAMES = ["U", "V", "W"] as const;
@@ -261,13 +262,47 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             };
         }
         case 8: {
-            // The counters K0.. are not touched by the generated bodies.
+            // The counters K0.. (bytes) and M0.. (words) are read, and now and then
+            // advanced, by the statements of their own loop only.
             if (loops === 3) return block(2);
-            const k = `K${loops}`, from = rand(4), to = pick([0, 3, 5, 255]), by = to === 255 ? 60 : 1 + rand(3);
+            const wide = rand(2) === 1, k = `${wide ? "M" : "K"}${loops}`, bits: Width = wide ? 16 : 8;
+            const from = rand(4), to = pick([0, 3, 5, wide ? 65535 : 255]), by = to > 5 ? (wide ? 20000 : 60) : 1 + rand(3);
+            const limit = rand(3) === 0 ? `(N0 + ${to})` : String(to), step = rand(3) === 0 ? `(N0 + ${by})` : String(by);
             const steps = Array.from({ length: 1 + rand(3) }, () => genStmt(rand, depth - 1, loops + 1));
+            let now = 0, left = false;
+            const uses: Step[] = [
+                { text: `U = U + ${k};`, run: () => { WORDS.U = mask(WORDS.U + now, 16); } },
+                { text: `X = X XOR ${k};`, run: () => { BYTES.X = mask(BYTES.X ^ now, 8); } },
+                { text: `BA(${k} AND 7) = ${k} + Y;`, run: () => { BA[now & 7] = mask(now + BYTES.Y, 8); } },
+                { text: `V = WA(${k} AND 7) - ${k};`, run: () => { WORDS.V = mask(WA[now & 7]! - now, 16); } },
+                { text: `WA(${k} AND 7) = ${k};`, run: () => { WA[now & 7] = now; } },
+                { text: `Z = Z * ${k} + BA(${k} AND 3);`, run: () => { BYTES.Z = mask(BYTES.Z * now + BA[now & 3]!, 8); } },
+                { text: `IF ${k} >= Y THEN Z = ${k} / 3;`, run: () => { if (now >= BYTES.Y) BYTES.Z = mask(Math.floor(now / 3), 8); } },
+                { text: `W = ID(${k}, W) + SHR(${k}, N1);`, run: () => { WORDS.W = mask(now - WORDS.W + (now >> 1), 16); } },
+                { text: `CALL SETX(${k});`, run: () => { const v = mask(now, 8); BYTES.X = v; if (v > 100) WORDS.U = v; } },
+                { text: `${k} = ${k} + 1;`, run: () => { now = mask(now + 1, bits); } },
+            ];
+            for (let n = rand(3); n > 0; n--) steps.splice(rand(steps.length + 1), 0, pick(uses));
+            // Leave early through a GOTO; the counter must be in memory by then.
+            const out = `OUT${labels++}`, at = pick([2, 3, 5]), jumps = rand(4) === 0;
+            if (jumps) {
+                steps.splice(rand(steps.length + 1), 0, {
+                    text: `IF ${k} = ${at} THEN GOTO ${out};`, run: () => { left = now === at; },
+                });
+            }
             return {
-                text: `DO ${k} = ${from} TO ${to}${by === 1 ? "" : ` BY ${by}`}; ${steps.map((s) => s.text).join(" ")} END;`,
-                run: () => { for (let i = from; i <= to; i += by) steps.forEach((s) => s.run()); },
+                text: `DO ${k} = ${from} TO ${limit}${by === 1 ? "" : ` BY ${step}`}; ${steps.map((s) => s.text).join(" ")} END;` +
+                    `${jumps ? ` ${out}:` : ""} Y = Y + ${k};`,
+                run: () => {
+                    left = false;
+                    for (now = from; now <= to; ) {
+                        for (const s of steps) { s.run(); if (left) break; }
+                        if (left) break;
+                        now += by;
+                        if (now !== mask(now, bits)) { now = mask(now, bits); break; }
+                    }
+                    BYTES.Y = mask(BYTES.Y + now, 8);
+                },
             };
         }
         default: {
@@ -298,7 +333,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         const text = body.map((s) => s.text).join("\n");
         const src = `
             DECLARE OUT ADDRESS(6) AT (0E000H); DECLARE BOUT BYTE(8) AT (0E010H); DECLARE WOUT ADDRESS(8) AT (0E020H);
-            DECLARE (X, Y, Z, I, J, K0, K1, K2, N0, N1, N2, N3, N4, N5, N6, N7) BYTE; DECLARE (U, V, W) ADDRESS;
+            DECLARE (X, Y, Z, I, J, K0, K1, K2, N0, N1, N2, N3, N4, N5, N6, N7) BYTE; DECLARE (U, V, W, M0, M1, M2) ADDRESS;
             DECLARE BA BYTE(8) INITIAL(${BA.join(", ")}); DECLARE WA ADDRESS(8) INITIAL(${WA.join(", ")});
             DECLARE ST(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) INITIAL(${ST_INIT()}); ${ST_DECL}
             DECLARE SOUT(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) AT (0E040H);

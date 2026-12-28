@@ -13,15 +13,15 @@ type Bench = { name: string; source: string; cycles: number; size: number; check
 const BENCHES: Bench[] = [
     {
         name: "sum", source: example("sum").replace("DECLARE RESULT BYTE;", "DECLARE RESULT BYTE AT (0E000H);"),
-        cycles: 1_315, size: 83,
+        cycles: 953, size: 79,
         check: (r) => expect(r.byte(0xe000)).toBe(36),
     },
     {
-        name: "videomem", source: example("videomem"), cycles: 381_543, size: 55,
+        name: "videomem", source: example("videomem"), cycles: 231_803, size: 50,
         check: (r) => expect(bytes(r, 0x76d0, 2340)).toEqual(Array.from({ length: 2340 }, (_, i) => i & 0xff)),
     },
     {
-        name: "sieve", cycles: 621_545, size: 1140,
+        name: "sieve", cycles: 425_515, size: 1122,
         source: `
             DECLARE F BYTE(1000); DECLARE (I, J) ADDRESS; DECLARE N ADDRESS AT (0E000H);
             N = 0;
@@ -36,7 +36,7 @@ const BENCHES: Bench[] = [
         check: (r) => expect(r.word(0xe000)).toBe(168),
     },
     {
-        name: "bubble", cycles: 232_123, size: 170,
+        name: "bubble", cycles: 119_634, size: 107,
         source: `
             DECLARE A BYTE(32) AT (0E000H); DECLARE (I, J, T) BYTE;
             DO I = 0 TO 31; A(I) = (I * 37 + 11) AND 0FFH; END;
@@ -51,7 +51,7 @@ const BENCHES: Bench[] = [
         },
     },
     {
-        name: "strlen", cycles: 3_325, size: 93,
+        name: "strlen", cycles: 1_765, size: 87,
         source: `
             DECLARE MEM BYTE(65535) AT (0); DECLARE S BYTE(40) INITIAL('THE QUICK BROWN FOX JUMPS OVER', 0);
             DECLARE L ADDRESS AT (0E000H);
@@ -63,7 +63,7 @@ const BENCHES: Bench[] = [
         check: (r) => expect(r.word(0xe000)).toBe(30),
     },
     {
-        name: "decimal", cycles: 22_266, size: 118,
+        name: "decimal", cycles: 22_233, size: 117,
         source: `
             DECLARE O BYTE(5) AT (0E000H); DECLARE V ADDRESS; DECLARE I BYTE;
             V = 54321; I = 5;

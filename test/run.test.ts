@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compile } from "../src/compile.ts";
 import { runPlm } from "./sim.ts";
 
 /*  Behavioural tests: compile, assemble, execute, look at the result.
@@ -313,4 +314,77 @@ test("array size before the type, as in Intel PL/M", () => {
 
 test("address of an array element", () => {
     expect(word("DECLARE A(9) ADDRESS AT (0E100H); X = 3; R = .A(X + 1) + (.A(2) - .A);")).toBe(0xe10c);
+});
+
+// Each loop here is one where the variable is, or must not be, in a register.
+describe("loop variables in registers", () => {
+    const loads = (src: string): string => compile(VARS + src);
+
+    test("RETURN from a loop leaves the counter in memory", () => {
+        expect(word(`
+            DECLARE G ADDRESS;
+            FIND: PROCEDURE ADDRESS;
+                DO G = 1 TO 1000; IF G * G > 500 THEN RETURN G + 1; END;
+                RETURN 0;
+            END FIND;
+            V = FIND; R = V * 100 + G;`)).toBe(2423);
+    });
+    test("the counter holds its final value after the loop", () => {
+        expect(byte(`DO X = 0 TO 9; Y = X; END; Q = X;`)).toBe(10);
+        expect(byte(`DO X = 0 TO 255; Y = X; END; Q = X + Y;`)).toBe(255);
+        expect(word(`DO V = 65530 TO 65535; W = V; END; R = W - V;`)).toBe(65535);
+    });
+    test("a counter changed by the body still ends the loop when it wraps", () => {
+        expect(byte(`Y = 0; DO X = 0 TO 5; Y = Y + 1; IF Y < 3 THEN X = 255; END; Q = Y;`)).toBe(1);
+    });
+    test("a procedure that reads or writes the variable sees memory", () => {
+        const step = `STEP: PROCEDURE; W = W + X; X = X + 1; END STEP; `;
+        expect(word(`${step} W = 0; DO X = 0 TO 9; CALL STEP; END; R = W;`)).toBe(20);
+        const deep = `${step} OUTER: PROCEDURE; CALL STEP; END OUTER; `;
+        expect(word(`${deep} W = 0; X = 0; DO WHILE X < 10; X = X + 1; CALL OUTER; END; R = W;`)).toBe(25);
+    });
+    test("a variable whose address is taken stays in memory", () => {
+        expect(word(`
+            DECLARE P ADDRESS; DECLARE B BASED P BYTE; P = .X; W = 0;
+            DO X = 0 TO 9; W = W + X; B = B + 1; END; R = W;`)).toBe(20);
+    });
+    test("an external routine may call back a procedure whose address is taken", () => {
+        const loop = (hook: string): string => loads(`
+            HOOK: PROCEDURE; ${hook} = 1; END HOOK;
+            ROM: PROCEDURE (F) AT (0F800H) REGS (HL); DECLARE F ADDRESS; END ROM;
+            R = .HOOK; DO X = 0 TO 9; CALL ROM(R); V = V + X; W = W + X; V = V + X; W = W + X; END;`);
+        expect(loop("Y")).toMatch(/inr\s+c/);
+        expect(loop("X")).not.toMatch(/inr\s+c/);
+    });
+    test("the register survives calls, including ones that pass BC", () => {
+        const asm = loads(`
+            ROM: PROCEDURE (A, B) AT (0F800H) REGS (BC, A); DECLARE A ADDRESS; DECLARE B BYTE; END ROM;
+            DO V = 0 TO 9; CALL ROM(V, V); W = W + V + V; Y = Y + V + V; END;`);
+        expect(asm).toMatch(/push\s+b[^]*call\s+rom\n\s+pop\s+b/);
+        expect(word(`
+            SQ: PROCEDURE (N) ADDRESS; DECLARE (N, S) ADDRESS; DECLARE K BYTE; S = 0;
+                IF N > 0 THEN DO K = 1 TO N; S = S + N; END;
+                RETURN S; END SQ;
+            W = 0; DO V = 1 TO 10; W = W + SQ(V) + V + V - V - V; END; R = W;`)).toBe(385);
+    });
+    test("a pointer walks through memory", () => {
+        expect(word(`
+            DECLARE T BYTE(6) INITIAL (1, 20, 30, 40, 50, 0); DECLARE P ADDRESS; DECLARE B BASED P BYTE;
+            P = .T; W = 0; DO WHILE B <> 0; W = W + B; P = P + 1; END; R = W * 10 + (P - .T);`)).toBe(1415);
+    });
+    test("a procedure that reads through the pointer sees it move", () => {
+        expect(word(`
+            DECLARE T BYTE(4) INITIAL (1, 20, 30, 0); DECLARE P ADDRESS; DECLARE B BASED P BYTE;
+            ADD: PROCEDURE; W = W + B; END ADD;
+            W = 0; DO P = .T TO .T + 2; CALL ADD; END; R = W;`)).toBe(51);
+    });
+    test("multiple assignment to a register and memory", () => {
+        expect(word(`
+            DECLARE A ADDRESS(4); W = 0;
+            DO WHILE W < 3; A(W), V, W = W + 1; END; R = A(0) + A(1) * 10 + A(2) * 100 + V * 1000;`)).toBe(3321);
+    });
+    test("an AT variable is stored on every pass", () => {
+        const asm = loads(`DO Q = 0 TO 9; Y = Y + Q; END;`);
+        expect(asm).toMatch(/inr\s+m/);
+    });
 });

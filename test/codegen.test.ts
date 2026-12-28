@@ -163,7 +163,8 @@ test("DO I = a TO b emits init, head, body, step, loop", () => {
         END;
     `);
     expect(out).toMatch(/^L\d+_iter:/m);
-    expect(out).toMatch(/^L\d+_iterend:/m);
+    expect(out).toMatch(/inr\s+c/);
+    expect(out).toMatch(/sta\s+i/);
     const sections = asm(out);
     expect(sections.length).toBe(1);
 });
@@ -215,7 +216,7 @@ test("SHL word emits dad h per bit", () => {
 test("shift with variable count emits a runtime loop", () => {
     const out = compile("DECLARE X BYTE; DECLARE N BYTE; X = SHR(X, N);");
     expect(out).toMatch(/^L\d+_shr_loop:/m);
-    expect(out).toMatch(/dcr\s+c/);
+    expect(out).toMatch(/dcr\s+e/);
 });
 
 test("DO CASE builds jump table and per-case bodies", () => {
