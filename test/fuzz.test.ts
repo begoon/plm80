@@ -108,6 +108,7 @@ function gen(rand: (n: number) => number, depth: number): Node {
     }
     if (kind === 1) {
         const wide = rand(2) === 1, table = wide ? WA : BA;
+        if (rand(8) === 0) return { text: wide ? "WA" : "BA", width: wide ? 16 : 8, eval: (w) => mask(table[0]!, w) };
         const off = rand(4), name = pick(["I", "J"] as const), i = { I: 1, J: 4 }[name];
         const text = `${wide ? "WA" : "BA"}(${rand(3) === 0 ? String(i + off) : off ? `${name} + ${off}` : name})`;
         return { text, width: wide ? 16 : 8, eval: (w) => mask(table[i + off]!, w) };
@@ -349,9 +350,10 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         }
         case 3: {
             const e = value(), i = pick([...B_NAMES, 3]), wide = rand(2) === 1;
-            const at = (): number => (i === 3 ? 3 : BYTES[i as "X"]) & 7;
+            const first = rand(6) === 0;        // no index
+            const at = (): number => first ? 0 : (i === 3 ? 3 : BYTES[i as "X"]) & 7;
             return {
-                text: `${wide ? "WA" : "BA"}(${i} AND 7) = ${e.text};`,
+                text: `${wide ? "WA" : "BA"}${first ? "" : `(${i} AND 7)`} = ${e.text};`,
                 run: () => { const to = at(), v = e.eval(wide ? 16 : 8); if (wide) WA[to] = v; else BA[to] = v; },
             };
         }
@@ -368,8 +370,9 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         }
         case 6: case 7: {
             const c = value(), yes = block(3), no = rand(2) === 1 ? block(3) : null;
+            const tag = (): string => rand(6) === 0 ? `TAG${labels++}: ` : "";
             return {
-                text: `IF ${c.text} THEN ${yes.text}${no ? ` ELSE ${no.text}` : ""}`,
+                text: `IF ${c.text} THEN ${tag()}${yes.text}${no ? ` ELSE ${tag()}${no.text}` : ""}`,
                 run: () => { if (c.eval(8) & 1) yes.run(); else no?.run(); },
             };
         }

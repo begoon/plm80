@@ -29,7 +29,7 @@ export function preprocess(tokens: Token[]): Token[] {
             inDeclare = true; lead = last!; written = depth = 0;
             continue;
         }
-        if (lead && tokens[i]!.kind === "ident" && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
+        if (lead && isName(tokens[i]!) && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
             const word = expand(tokens[i + 1]!, macros, new Set());
             if (word.length === 1 && isKw(word[0], "LITERALLY")) {
                 const body = tokenizeText(tokens[i + 2]!.text);
@@ -61,12 +61,14 @@ export function preprocess(tokens: Token[]): Token[] {
 function isKw(t: Token | undefined, keyword: Keyword): boolean {
     return t?.kind === "kw" && t.keyword === keyword;
 }
+// Intel's PL/M-80 has no WORD type, so programs define it.
+function isName(t: Token): boolean { return t.kind === "ident" || isKw(t, "WORD"); }
 function isEnd(t: Token | undefined): boolean {
     return t?.kind === "punct" && (t.text === "," || t.text === ";");
 }
 
 function expand(tok: Token, macros: Map<string, Token[]>, seen: Set<string>): Token[] {
-    if (tok.kind !== "ident" || !macros.has(tok.text) || seen.has(tok.text)) {
+    if (!isName(tok) || !macros.has(tok.text) || seen.has(tok.text)) {
         return [tok];
     }
     const next = new Set(seen).add(tok.text);

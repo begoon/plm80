@@ -69,6 +69,8 @@ export type Resolution = {
     unwinds: Map<GotoStmt, Proc>;
     // Can code of another file jump into this one?
     publicLabels: boolean;
+    // Is the address of a label used?  Then a jump to an address may lead there.
+    labelTaken: boolean;
     // Procedures whose address is taken; they may be called from anywhere.
     addressTaken: Set<Proc>;
     // Procedures that may run inside an interrupt, and those that may run
@@ -118,6 +120,7 @@ export function analyze(program: Program): Resolution {
         leaves: new Set(),
         unwinds: new Map(),
         publicLabels: false,
+        labelTaken: false,
         memberOf: new Map(),
     };
     const a = new Analyzer(res);
@@ -522,7 +525,7 @@ class Analyzer {
         if (sym.kind === "label") throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
         this.res.symOf.set(t, sym);
         if (t.kind === "member") {
-            return this.typeMember(t, scope, false);
+            return this.typeMember(t, scope);
         } else if (sym.decl.type.kind === "struct") {
             throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
         } else if (t.kind === "index") {
@@ -530,17 +533,13 @@ class Analyzer {
                 throw new SemaError(`'${t.name}' is not an array`, t.pos);
             }
             this.typeExpr(t.index, scope);
-        } else {
-            if (sym.decl.type.kind === "array") {
-                throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
-            }
         }
         const { type } = sym.decl;
         return type.kind === "array" ? type.element : type.kind;
     }
 
-    // Resolves NAME(i).MEMBER(j).  An address may leave out the last index.
-    private typeMember(e: MemberRef, scope: Scope, forAddress: boolean): ScalarKind {
+    // Resolves NAME(i).MEMBER(j).  Without an index it is the first element.
+    private typeMember(e: MemberRef, scope: Scope): ScalarKind {
         const sym = scope.lookup(e.name);
         if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
         if (sym.kind !== "var" || sym.decl.type.kind !== "struct") {
@@ -552,10 +551,8 @@ class Analyzer {
         if (!member) throw new SemaError(`structure '${e.name}' has no member '${e.member}'`, e.pos);
         this.res.memberOf.set(e, member);
         if (count === undefined && e.index) throw new SemaError(`'${e.name}' is not an array of structures`, e.pos);
-        if (count !== undefined && !e.index) throw new SemaError(`'${e.name}' is an array of structures and needs an index`, e.pos);
         const isArray = member.type.kind === "array";
         if (!isArray && e.memberIndex) throw new SemaError(`member '${e.member}' is not an array`, e.pos);
-        if (isArray && !e.memberIndex && !forAddress) throw new SemaError(`array member '${e.member}' needs an index`, e.pos);
         if (e.index) this.typeExpr(e.index, scope);
         if (e.memberIndex) this.typeExpr(e.memberIndex, scope);
         return member.type.kind === "array" ? member.type.element : member.type.kind;
@@ -649,9 +646,9 @@ class Analyzer {
                 if (sym.decl.type.kind === "struct") {
                     throw new SemaError(`structure '${e.name}' has no value; name one of its members`, e.pos);
                 }
-                return toResolved(sym.decl.type);
+                return { kind: elementOf(sym.decl.type) };     // of an array, the first element
             }
-            case "member": return { kind: this.typeMember(e, scope, false) };
+            case "member": return { kind: this.typeMember(e, scope) };
             case "index": {
                 const sym = scope.lookup(e.name);
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
@@ -694,6 +691,7 @@ class Analyzer {
                 return { kind: sym.sig.return };
             }
             case "builtin": {
+                if (scope.lookup(e.name)) throw new SemaError(`'${e.name}' is declared here, so the built-in ${e.name} cannot be used`, e.pos);
                 for (const a of e.args) this.typeExpr(a, scope);
                 switch (e.name) {
                     case "LOW":
@@ -712,12 +710,14 @@ class Analyzer {
                 const sym = scope.lookup(e.name);
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
                 this.res.symOf.set(e, sym);
-                if (sym.kind !== "var" && sym.kind !== "param" && sym.kind !== "proc") {
-                    throw new SemaError(`cannot take address of '${e.name}'`, e.pos);
+                if (sym.kind === "label") {
+                    if (e.target) throw new SemaError(`label '${e.name}' has no elements or members`, e.pos);
+                    this.res.labelTaken = true;
+                    return { kind: "address" };
                 }
                 if (sym.kind === "proc") this.res.addressTaken.add(sym.proc);
                 const t = e.target;
-                if (t?.kind === "member") this.typeMember(t, scope, true);
+                if (t?.kind === "member") this.typeMember(t, scope);
                 else if (t?.kind === "index") {
                     const type = sym.kind === "proc" ? undefined : sym.decl.type;
                     if (sym.kind === "proc" || !(hasElements(sym.decl) || (type?.kind === "struct" && type.count !== undefined))) {
@@ -799,11 +799,6 @@ function scalarOf(t: PlmType, pos: Pos, allowScalarOnly: boolean): ScalarKind {
         return t.element;
     }
     return t.kind;
-}
-
-function toResolved(t: Exclude<PlmType, { kind: "struct" }>): ResolvedType {
-    if (t.kind === "array") return { kind: "array", element: t.element, size: t.size };
-    return { kind: t.kind };
 }
 
 function promote(l: ResolvedType, r: ResolvedType, pos: Pos): ResolvedType {

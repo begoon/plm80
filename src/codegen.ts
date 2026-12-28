@@ -1303,9 +1303,6 @@ class Codegen {
         if (this.inReg(e)) return null;
         const at = this.locate(e);
         if (!at) return null;
-        if (e.kind === "ref" && at.decl.type.kind === "array") {
-            throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
-        }
         const known = this.fixedOffset(at);
         return known === null ? null : { label: offset(this.labels.ofDecl(at.decl), known), width: at.width };
     }

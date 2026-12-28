@@ -47,10 +47,14 @@ class Parser {
         this.i++;
         return t;
     }
+    // Intel's PL/M-80 has no WORD type, and its built-in functions are not
+    // reserved, so programs use them as names.
+    private isName(t: Token): boolean {
+        return t.kind === "ident" || (t.kind === "kw" && (t.text === "WORD" || this.isBuiltin(t.text)));
+    }
     private eatIdent(): Token {
         const t = this.at();
-        // Intel's PL/M-80 has no WORD type, so programs use it as a name.
-        if (t.kind !== "ident" && !this.isKw("WORD")) throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
+        if (!this.isName(t)) throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
         this.i++;
         return t;
     }
@@ -442,13 +446,21 @@ class Parser {
         return this.assignStmt();
     }
 
+    // One statement after THEN, ELSE or in a DO CASE.  Labels in front belong to
+    // it, so they are kept together in a DO.
+    private branch(): Stmt {
+        const { pos } = this.at(), body: Stmt[] = [];
+        do body.push(this.statement()); while (body.at(-1)!.kind === "label");
+        return body.length === 1 ? body[0]! : { kind: "do", body, pos };
+    }
+
     private ifStmt(): Stmt {
         const kw = this.eatKw("IF");
         const cond = this.expression();
         this.eatKw("THEN");
-        const then = this.statement();
+        const then = this.branch();
         let elseS: Stmt | undefined;
-        if (this.isKw("ELSE")) { this.eatKw("ELSE"); elseS = this.statement(); }
+        if (this.isKw("ELSE")) { this.eatKw("ELSE"); elseS = this.branch(); }
         return { kind: "if", cond, then, ...(elseS ? { else: elseS } : {}), pos: kw.pos };
     }
 
@@ -469,7 +481,7 @@ class Parser {
             const cases: Stmt[] = [];
             while (!this.isKw("END")) {
                 if (this.eof()) throw new ParseError(`unterminated DO CASE`, kw.pos);
-                cases.push(this.statement());
+                cases.push(this.branch());
             }
             this.endDo(label);
             return { kind: "case", selector, cases, pos: kw.pos };
@@ -710,13 +722,17 @@ class Parser {
                 this.i++;
                 return { kind: "list", values: [{ kind: "str", value: text.text, pos: text.pos }], pos: dot.pos };
             }
+            if (text.kind === "number") {
+                this.i++;
+                return { kind: "list", values: [{ kind: "num", value: this.numValue(text), pos: text.pos }], pos: dot.pos };
+            }
             const target = this.lvalue();
             return {
                 kind: "addrOf", name: target.name, pos: dot.pos,
                 ...(target.kind === "ref" ? {} : { target }),
             };
         }
-        if (t.kind === "kw" && this.isBuiltin(t.text)) {
+        if (t.kind === "kw" && this.isBuiltin(t.text) && this.isPunct("(", 1)) {
             const name = t.text as import("./ast.ts").BuiltinName;
             const pos = t.pos;
             this.i++;
@@ -732,7 +748,7 @@ class Parser {
             this.eatPunct(")");
             return e;
         }
-        if (t.kind === "ident" || this.isKw("WORD")) {
+        if (this.isName(t)) {
             this.i++;
             if (this.isPunct("(")) {
                 this.eatPunct("(");

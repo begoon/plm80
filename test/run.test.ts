@@ -294,11 +294,16 @@ describe("STRUCTURE", () => {
             Q = T(1).NAME(1); R = T(0).W + T(1).W + T(0).NAME(0);`)).toBe(3065);
         expect(() => runPlm("DECLARE S STRUCTURE (A BYTE) INITIAL(1, 2);")).toThrow(/too many INITIAL/);
     });
+    test("without an index it is the first element", () => {
+        const s = "DECLARE T(2) STRUCTURE (A BYTE, W(2) ADDRESS) INITIAL(1, 2, 300, 4, 5, 6); ";
+        expect(word(`${s} R = T.W + T(1).W + T.W(1) + T.A;`)).toBe(308);
+        expect(word(`${s} T.W = 9; T(1).W = 8; R = T(0).W(0) + T(1).W(0) + (.T.W - .T);`)).toBe(18);
+    });
     test("mistakes are reported", () => {
         const s = "DECLARE S STRUCTURE (A BYTE, B(2) BYTE); DECLARE T(2) STRUCTURE (A BYTE); DECLARE X BYTE;";
         for (const [src, msg] of [
             ["X = S;", /has no value/], ["S = 1;", /assign to a member/], ["X = S.Z;", /no member 'Z'/],
-            ["X = T.A;", /needs an index/], ["X = S(1).A;", /not an array of structures/], ["X = S.B;", /needs an index/],
+            ["X = S(1).A;", /not an array of structures/],
             ["X = S.A(1);", /not an array/], ["X = X.A;", /not a STRUCTURE/], ["DO T = 1 TO 2; END;", /must be scalar/],
             ["DECLARE U STRUCTURE (A BYTE, A BYTE);", /duplicate member/],
             ["DECLARE U STRUCTURE (A STRUCTURE (B BYTE));", /cannot contain/],
@@ -955,4 +960,46 @@ describe("STACKPTR", () => {
         expect(word(`DECLARE STACKPTR BYTE; STACKPTR = 5; R = STACKPTR;`)).toBe(5);
         expect(() => word(`R = (STACKPTR := 5);`)).toThrow(/cannot use := with STACKPTR/);
     });
+});
+
+test("an array without an index is its first element", () => {
+    const s = "DECLARE A(3) BYTE INITIAL(5, 6, 7), WW(2) ADDRESS INITIAL(1000, 2000); ";
+    expect(word(`${s} R = A + WW;`)).toBe(1005);
+    expect(word(`${s} A, WW = 0; R = A(0) + A(1) + WW(0) + WW(1);`)).toBe(2006);
+    expect(word(`${s} V = (A := 9) + A; IF A THEN WW = WW + V; R = WW;`)).toBe(1018);
+    expect(word(`${s} DECLARE P ADDRESS, B BASED P (9) BYTE; P = .A(1); B = B + 1; R = B + A(1) * 10;`)).toBe(77);
+    expect(word(`${s} F: PROCEDURE (X) ADDRESS; DECLARE X ADDRESS; RETURN X + 1; END F; DO WHILE A < 9; A = A + 1; END; R = F(WW) + A;`)).toBe(1010);
+});
+
+describe("the address of a label", () => {
+    test("can be jumped to and stored", () => {
+        expect(word(`DECLARE P ADDRESS; V = 1; P = .L; GO TO P; V = 2; L: R = V;`)).toBe(1);
+        expect(word(`DECLARE T (2) ADDRESS DATA (.L1, .L2 - 3), P ADDRESS; P = T(1) + 3; GO TO P; L1: R = 1; HALT; L2: R = 2;`)).toBe(2);
+    });
+    test("lets a procedure end the loop that calls it", () => {
+        // Nothing but the jump keeps the variables of these loops out of a register.
+        const p = "DECLARE A ADDRESS, N BYTE, T (20) BYTE; P: PROCEDURE; N = N + 1; IF N = 7 THEN GO TO A; END P; A = .L; N, V = 0;";
+        expect(word(`${p} DO X = 0 TO 8; T(X) = X; T(X) = T(X) + X; CALL P; END; L: R = X;`)).toBe(6);
+        expect(word(`${p} DO WHILE V < 20; T(V) = V; V = V + 1; T(V) = V; V = V + 1; CALL P; END; L: R = V;`)).toBe(14);
+        expect(word(`DECLARE A ADDRESS; P: PROCEDURE; IF X = 7 THEN GO TO A; END P;
+            A = .L; DO X = 0 TO 9; CALL P; END; L: R = X;`)).toBe(7);
+    });
+});
+
+test("names of built-in functions can be declared", () => {
+    expect(word(`P: PROCEDURE (HIGH, LOW) ADDRESS; DECLARE (HIGH, LOW) BYTE; RETURN HIGH * 10 + LOW; END P;
+        R = P(3, 4) + LOW(513);`)).toBe(35);
+    expect(() => runPlm("DECLARE LOW (3) BYTE, X BYTE; X = LOW(1);")).toThrow(/'LOW' is declared here/);
+});
+
+test("the address of a number is that of a constant", () => {
+    expect(word("DECLARE P ADDRESS, B BASED P BYTE; P = .0E5H; R = B;")).toBe(0xe5);
+});
+
+test("a label belongs to the statement after it", () => {
+    expect(word("V = 1; IF V = 1 THEN R = 5; ELSE L: R = 6;")).toBe(5);
+    expect(word("V = 1; IF V = 0 THEN L: R = 6; ELSE R = 5;")).toBe(5);
+    expect(word("R = 5; IF R = 0 THEN L: M: DO; R = 6; END M;")).toBe(5);
+    expect(word("V = 1; DO CASE V; L0: R = 7; L1: M1: R = 8; R = 9; END;")).toBe(8);
+    expect(word("V, R = 0; IF V THEN; ELSE L: DO; R = R + 1; IF R < 4 THEN GO TO L; END;")).toBe(4);
 });

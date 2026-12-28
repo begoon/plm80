@@ -70,3 +70,19 @@ test("expanded tokens stand where the macro was used", () => {
     const out = pp("DECLARE N LITERALLY '1 + 2';\n  X = N;");
     expect(out.filter((t) => t.kind === "number").map((t) => [t.pos.line, t.pos.col])).toEqual([[2, 7], [2, 7]]);
 });
+
+test("a macro can start a comment that the source ends", () => {
+    const src = (on: string): string => `DECLARE LIT LITERALLY 'LITERALLY'; DECLARE ON LIT '${on}', OFF LITERALLY ' /* ';
+        ON A = 1; OFF *** */ B = '/*'; C = 2; ON OFF *** */ D`;
+    const texts = (on: string): string => pp(src(on)).map((t) => t.text).join(" ").trim();
+    expect(texts("/*")).toBe("B = /* ; C = 2 ; D");
+    expect(texts("X /*")).toBe("X B = /* ; C = 2 ; X D");
+    expect(texts("")).toBe("A = 1 ; B = /* ; C = 2 ; D");
+    expect(pp("DECLARE S LITERALLY '''/*'''; B = S; C = 2;").map((t) => t.text).join(" ").trim()).toBe("B = /* ; C = 2 ;");
+    expect(texts("/* */")).toBe("A = 1 ; B = /* ; C = 2 ; D");
+});
+
+test("WORD can be defined, in the DECLARE that defines LITERALLY", () => {
+    const out = pp("DECLARE LIT LITERALLY 'LITERALLY', WORD LIT 'ADDRESS', X WORD;");
+    expect(out.map((t) => t.text).join(" ").trim()).toBe("DECLARE X ADDRESS ;");
+});

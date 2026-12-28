@@ -6,13 +6,19 @@ const KEYWORD_SET = new Set<string>(KEYWORDS);
 const MAX_INCLUDES = 20;
 
 export function tokenize(source: string, opts: ControlOptions = {}): Token[] {
-    return scan(source, { opts, switches: new Switches(opts.set) }, []);
+    return scan(source, { opts, switches: new Switches(opts.set), openers: new Set() }, []);
 }
 
 // The replacement text of a LITERALLY, where `$` has no special meaning.
 export function tokenizeText(source: string): Token[] { return scan(source, null, []); }
 
-type Controls = { opts: ControlOptions; switches: Switches };
+// `openers` are the LITERALLY names whose text starts a comment without ending
+// it: the comment goes on in the source, after the name.
+type Controls = { opts: ControlOptions; switches: Switches; openers: Set<string> };
+
+function opensComment(text: string): boolean {
+    return text.replace(/'[^']*'|\/\*[^]*?\*\//g, " ").includes("/*");
+}
 
 // `files` are the included files being read, the current one last.
 function scan(source: string, controls: Controls | null, files: string[]): Token[] {
@@ -30,6 +36,11 @@ function scan(source: string, controls: Controls | null, files: string[]): Token
             else col++;
             i++;
         }
+    };
+
+    const skipComment = (): void => {
+        while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) advance();
+        if (i < source.length) advance(2);
     };
 
     // One for each open $IF: is its present branch read, and was any so far?
@@ -97,8 +108,7 @@ function scan(source: string, controls: Controls | null, files: string[]): Token
 
         if (c === "/" && source[i + 1] === "*") {
             advance(2);
-            while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) advance();
-            if (i < source.length) advance(2);
+            skipComment();
             continue;
         }
 
@@ -113,6 +123,7 @@ function scan(source: string, controls: Controls | null, files: string[]): Token
                 tokens.push({ kind: "kw", text, keyword: text as Keyword, pos: start });
             } else {
                 tokens.push({ kind: "ident", text, pos: start });
+                if (controls?.openers.has(text)) skipComment();
             }
             continue;
         }
@@ -152,6 +163,11 @@ function scan(source: string, controls: Controls | null, files: string[]): Token
                 }
                 text += source[i];
                 advance();
+            }
+            // NAME LITERALLY '/*', where LITERALLY may be a macro too.
+            const [name, word] = tokens.slice(-2);
+            if (controls && name?.kind === "ident" && (word?.kind === "ident" || word?.keyword === "LITERALLY") && opensComment(text)) {
+                controls.openers.add(name.text);
             }
             tokens.push({ kind: "string", text, pos: start });
             continue;

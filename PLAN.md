@@ -50,7 +50,7 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 6. Original Intel and CP/M sources
 
-Measured on 184 Rosetta Code programs; 173 compile. Of the 151 with a published
+Measured on 184 Rosetta Code programs; 174 compile (`super-d-numbers` since the last full comparison). Of the 151 with a published
 output to compare, 126 print it, 14 print it as far as they got within the cycle
 limit, and 11 differ:
 
@@ -81,11 +81,15 @@ Sections A to C are in the order suggested; the rest
 can be picked in any order.
 
 The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3), of
-which 32 compile and assemble as they are, once their external names are given
-some address. `LOAD` of CP/M 2.2 was also run, on the simulator with a small
-file system: it makes the right COM file from a HEX file and reports a bad check
-sum. The others stopped first at the causes counted here. A file can have more
-behind the first one.
+which 43 compile and assemble as they are, once their external names are given
+some address. Three tools of CP/M 2.2 were also run, on the simulator with a
+small file system, and do their job: `LOAD`, `STAT` and `SUBMIT`. The others
+stopped first at the causes counted here. A file can have more behind the first
+one. About ten can not be compiled by anyone: they are damaged copies, with
+missing quotes or stray characters, or lack a file they include.
+
+Running a program finds what compiling does not: `STAT` showed that a label
+after `ELSE` made the branch run always.
 
 ## A. Finish the original sources
 
@@ -94,16 +98,18 @@ behind the first one.
       (Ctrl-Z ends the included file, not the program); `$IF` / `$SET`
 - [x] `PUBLIC` and `EXTERNAL`, accepted in a single file at first
 - [x] `STACKPTR`, to read and to assign (10 files)
-- [ ] A comment opened inside `LITERALLY '/*'`, used to switch code off (up to
-      10 files)
-- [ ] `.NAME` of a procedure or label, also in `DATA` (7 files)
-- [ ] An array name without an index means element 0 (4 files, and
-      `super-d-numbers`)
-- [ ] `CARRY`, `ZERO`, `SIGN`, `PARITY`, `PLUS`, `MINUS`, `SCL`, `SCR` (7 files).
+- [x] A comment opened inside `LITERALLY '/*'`, used to switch code off
+- [x] `.NAME` of a procedure or label, also in `DATA`
+- [x] An array name without an index means element 0
+- [x] A label after `THEN`, `ELSE` or in `DO CASE` belongs to the statement
+- [ ] Run `ED`, which compiles now, on the simulator
+- [ ] `CARRY`, `ZERO`, `SIGN`, `PARITY`, `PLUS`, `MINUS`, `SCL`, `SCR` (9 files, `PIP` among them).
       The hard one: they see the flags of the instruction before, so the order
       Intel's compiler generates matters, and the peephole pass must keep it
-- [ ] `CALL` through an address variable
-- [ ] `GO TO` from a nested procedure to a label of the procedure around it (1)
+- [ ] `CALL` through an address variable (4 files)
+- [ ] `GO TO` from a nested procedure to a label of the procedure around it (4
+      files, `BDOS` among them)
+- [ ] `BASED` on a member of a structure, `BASED S.PTR` (2 files)
 - [ ] Labels that belong to their `DO` block instead of the whole procedure
 - [ ] `DATA` stored between the procedures, for programs that look for a
       procedure behind it (`cycle-detection`)

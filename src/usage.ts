@@ -131,9 +131,10 @@ export class Usage {
 
     // May a call of `from` end in a GO TO into the main program?
     private unwinds(from: Proc): boolean {
-        const { unwinds, publicLabels } = this.res;
+        const { unwinds, publicLabels, labelTaken, leaves } = this.res;
         return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) ||
-            (publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p)));
+            (publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p))) ||
+            (labelTaken && [...this.byProc.keys()].some((p) => (isElsewhere(p) || leaves.has(p)) && canReach(this.res, from, p)));
     }
 
     // Can `from` get to `to` through an external routine?  Such a routine may

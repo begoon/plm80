@@ -67,6 +67,8 @@ Scopes: every `DO` with declarations is a `block` scope; procedures nest. Later 
 
 A `GO TO` from a procedure into the main program is in `res.unwinds`: it restores the stack pointer (`planStack`, slot `rt_sp`), and loops that may call such a procedure get no register variable (`LoopUsage.noRegister`). `STACKPTR` is predeclared (`isStackPtr`), without a symbol.
 
+An array or structure array without an index is its first element. Labels after `THEN`, `ELSE` or in `DO CASE` belong to the statement behind them: `branch()` in the parser puts them in a `DO`. `res.labelTaken`: with `.LABEL` in the program, jumps through an address and external routines count as unwinding. A `LITERALLY` text that opens a comment is handled in the lexer (`openers`).
+
 Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` or an address variable (`res.leaves`; `passParams` loads BC/DE from the slots first).
 
 Expressions with side effects: `:=` is an `embed` node. `hasCall(e)` without a target is true for it, `assigns(e)` finds it. Order is left to right, indexes on the left of an assignment first (`addressesFirst`). A `push b` / `pop b` pair must not enclose the evaluation of an `embed` whose target is in BC: `emitCall` pushes after the arguments, and `Usage.pinned` covers the calls that cannot.
@@ -81,7 +83,7 @@ Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `
 
 `*` `/` `MOD` are supported for both BYTE and WORD via runtime helpers in `src/runtime.ts` (`rt_mul8`, `rt_div8`, `rt_mod8`, `rt_mul16`, `rt_div16`, `rt_mod16`). The codegen tracks which helpers are referenced and appends only those to the output, after the user procs and before the data section. Helpers follow the same ABI as user procs: byte ops take A=lhs, B=rhs and return result in A; word ops take HL=lhs, DE=rhs and return result in HL.
 
-**Rejected outright (for v0):** nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
+**Rejected outright (for v0):** nested `STRUCTURE`, multi-register structured returns like monitor's `inpblock`.
 
 Adding a feature typically touches: lexer (if a new keyword), `ast.ts` (if a new node shape), parser, sema (resolution/typing), codegen (emission), and a test per stage.
 

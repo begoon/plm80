@@ -29,7 +29,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
 | Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `DOUBLE(b)`, `MEMORY` (the bytes after the program), `INPUT(port)` |
-| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE` |
+| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE`. The text may open a comment (`'/*'`) that the source closes, to switch code off |
 | Values in expressions | `'A'` and `'AB'` as numbers, `(A := B + 1)`, `.('TEXT', 13, 10)` and `.'TEXT'` for the address of constants |
 
 ### Not yet implemented
@@ -144,7 +144,7 @@ just serve-playground    # bundles docs/playground.js, serves docs/ on :8733
 | `INPUT(n)` | Reads I/O port `n`, a constant from 0 to 255. Never skipped, even where `AND` / `OR` could stop early. |
 | `OUTPUT(n) = value;` | Writes a byte to I/O port `n`, also a constant. |
 
-The names are not reserved: if a program declares its own `MOVE` or `SIZE`, that one is used.
+The names are not reserved: if a program declares its own `MOVE` or `SIZE`, that one is used. `LOW`, `HIGH` and the shifts can be declared too.
 
 ---
 
@@ -184,6 +184,18 @@ OLDSP = STACKPTR; STACKPTR = .STACK(LENGTH(STACK));
 ```
 
 Read it in a statement of its own: in the middle of an expression the compiler may have something on the stack. A `GO TO` from a procedure to a label of the main program puts the stack pointer back to where the main program had it.
+
+An array without an index is its first element: `A = 0` sets `A(0)`, and `CALL P(A)` passes `A(0)`. To pass the array itself, pass its address, `.A`.
+
+`.NAME` also works for a procedure or a label, and the address can be the target of a `GO TO`:
+
+```plm
+DECLARE NEXT ADDRESS;
+NEXT = .FINISH;
+GO TO NEXT;
+```
+
+Such a jump does not touch the stack, so one from a procedure into the main program leaves the return address there. A `GO TO` that names the label does not.
 
 ### Control lines
 
