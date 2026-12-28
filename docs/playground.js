@@ -1206,10 +1206,13 @@ function withoutDrive(name) {
 var KEYWORD_SET = new Set(KEYWORDS);
 var MAX_INCLUDES = 20;
 function tokenize(source, opts = {}) {
-  return scan(source, { opts, switches: new Switches(opts.set) }, []);
+  return scan(source, { opts, switches: new Switches(opts.set), openers: new Set }, []);
 }
 function tokenizeText(source) {
   return scan(source, null, []);
+}
+function opensComment(text) {
+  return text.replace(/'[^']*'|\/\*[^]*?\*\//g, " ").includes("/*");
 }
 function scan(source, controls, files) {
   const file = files.at(-1);
@@ -1228,6 +1231,12 @@ function scan(source, controls, files) {
         col++;
       i++;
     }
+  };
+  const skipComment = () => {
+    while (i < source.length && !(source[i] === "*" && source[i + 1] === "/"))
+      advance();
+    if (i < source.length)
+      advance(2);
   };
   const branches = [];
   const skipLine = () => {
@@ -1303,10 +1312,7 @@ function scan(source, controls, files) {
     }
     if (c === "/" && source[i + 1] === "*") {
       advance(2);
-      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/"))
-        advance();
-      if (i < source.length)
-        advance(2);
+      skipComment();
       continue;
     }
     const start = here();
@@ -1320,6 +1326,8 @@ function scan(source, controls, files) {
         tokens.push({ kind: "kw", text, keyword: text, pos: start });
       } else {
         tokens.push({ kind: "ident", text, pos: start });
+        if (controls?.openers.has(text))
+          skipComment();
       }
       continue;
     }
@@ -1371,6 +1379,10 @@ function scan(source, controls, files) {
         text += source[i];
         advance();
       }
+      const [name, word] = tokens.slice(-2);
+      if (controls && name?.kind === "ident" && (word?.kind === "ident" || word?.keyword === "LITERALLY") && opensComment(text)) {
+        controls.openers.add(name.text);
+      }
       tokens.push({ kind: "string", text, pos: start });
       continue;
     }
@@ -1421,7 +1433,7 @@ function preprocess(tokens) {
       written = depth = 0;
       continue;
     }
-    if (lead && tokens[i].kind === "ident" && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
+    if (lead && isName(tokens[i]) && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
       const word = expand(tokens[i + 1], macros, new Set);
       if (word.length === 1 && isKw(word[0], "LITERALLY")) {
         const body = tokenizeText(tokens[i + 2].text);
@@ -1466,11 +1478,14 @@ function preprocess(tokens) {
 function isKw(t, keyword) {
   return t?.kind === "kw" && t.keyword === keyword;
 }
+function isName(t) {
+  return t.kind === "ident" || isKw(t, "WORD");
+}
 function isEnd(t) {
   return t?.kind === "punct" && (t.text === "," || t.text === ";");
 }
 function expand(tok, macros, seen) {
-  if (tok.kind !== "ident" || !macros.has(tok.text) || seen.has(tok.text)) {
+  if (!isName(tok) || !macros.has(tok.text) || seen.has(tok.text)) {
     return [tok];
   }
   const next = new Set(seen).add(tok.text);
@@ -1553,9 +1568,12 @@ class Parser {
     this.i++;
     return t;
   }
+  isName(t) {
+    return t.kind === "ident" || t.kind === "kw" && (t.text === "WORD" || this.isBuiltin(t.text));
+  }
   eatIdent() {
     const t = this.at();
-    if (t.kind !== "ident" && !this.isKw("WORD"))
+    if (!this.isName(t))
       throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
     this.i++;
     return t;
@@ -1983,15 +2001,22 @@ class Parser {
     }
     return this.assignStmt();
   }
+  branch() {
+    const { pos } = this.at(), body = [];
+    do
+      body.push(this.statement());
+    while (body.at(-1).kind === "label");
+    return body.length === 1 ? body[0] : { kind: "do", body, pos };
+  }
   ifStmt() {
     const kw = this.eatKw("IF");
     const cond = this.expression();
     this.eatKw("THEN");
-    const then = this.statement();
+    const then = this.branch();
     let elseS;
     if (this.isKw("ELSE")) {
       this.eatKw("ELSE");
-      elseS = this.statement();
+      elseS = this.branch();
     }
     return { kind: "if", cond, then, ...elseS ? { else: elseS } : {}, pos: kw.pos };
   }
@@ -2012,7 +2037,7 @@ class Parser {
       while (!this.isKw("END")) {
         if (this.eof())
           throw new ParseError(`unterminated DO CASE`, kw.pos);
-        cases.push(this.statement());
+        cases.push(this.branch());
       }
       this.endDo(label);
       return { kind: "case", selector, cases, pos: kw.pos };
@@ -2263,6 +2288,10 @@ class Parser {
         this.i++;
         return { kind: "list", values: [{ kind: "str", value: text.text, pos: text.pos }], pos: dot.pos };
       }
+      if (text.kind === "number") {
+        this.i++;
+        return { kind: "list", values: [{ kind: "num", value: this.numValue(text), pos: text.pos }], pos: dot.pos };
+      }
       const target = this.lvalue();
       return {
         kind: "addrOf",
@@ -2271,7 +2300,7 @@ class Parser {
         ...target.kind === "ref" ? {} : { target }
       };
     }
-    if (t.kind === "kw" && this.isBuiltin(t.text)) {
+    if (t.kind === "kw" && this.isBuiltin(t.text) && this.isPunct("(", 1)) {
       const name = t.text;
       const pos = t.pos;
       this.i++;
@@ -2290,7 +2319,7 @@ class Parser {
       this.eatPunct(")");
       return e;
     }
-    if (t.kind === "ident" || this.isKw("WORD")) {
+    if (this.isName(t)) {
       this.i++;
       if (this.isPunct("(")) {
         this.eatPunct("(");
@@ -2401,6 +2430,7 @@ function analyze(program) {
     leaves: new Set,
     unwinds: new Map,
     publicLabels: false,
+    labelTaken: false,
     memberOf: new Map
   };
   const a = new Analyzer(res);
@@ -2817,7 +2847,7 @@ class Analyzer {
       throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
     this.res.symOf.set(t, sym);
     if (t.kind === "member") {
-      return this.typeMember(t, scope, false);
+      return this.typeMember(t, scope);
     } else if (sym.decl.type.kind === "struct") {
       throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
     } else if (t.kind === "index") {
@@ -2825,15 +2855,11 @@ class Analyzer {
         throw new SemaError(`'${t.name}' is not an array`, t.pos);
       }
       this.typeExpr(t.index, scope);
-    } else {
-      if (sym.decl.type.kind === "array") {
-        throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
-      }
     }
     const { type } = sym.decl;
     return type.kind === "array" ? type.element : type.kind;
   }
-  typeMember(e, scope, forAddress) {
+  typeMember(e, scope) {
     const sym = scope.lookup(e.name);
     if (!sym)
       throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
@@ -2848,13 +2874,9 @@ class Analyzer {
     this.res.memberOf.set(e, member);
     if (count === undefined && e.index)
       throw new SemaError(`'${e.name}' is not an array of structures`, e.pos);
-    if (count !== undefined && !e.index)
-      throw new SemaError(`'${e.name}' is an array of structures and needs an index`, e.pos);
     const isArray = member.type.kind === "array";
     if (!isArray && e.memberIndex)
       throw new SemaError(`member '${e.member}' is not an array`, e.pos);
-    if (isArray && !e.memberIndex && !forAddress)
-      throw new SemaError(`array member '${e.member}' needs an index`, e.pos);
     if (e.index)
       this.typeExpr(e.index, scope);
     if (e.memberIndex)
@@ -2957,10 +2979,10 @@ class Analyzer {
         if (sym.decl.type.kind === "struct") {
           throw new SemaError(`structure '${e.name}' has no value; name one of its members`, e.pos);
         }
-        return toResolved(sym.decl.type);
+        return { kind: elementOf(sym.decl.type) };
       }
       case "member":
-        return { kind: this.typeMember(e, scope, false) };
+        return { kind: this.typeMember(e, scope) };
       case "index": {
         const sym = scope.lookup(e.name);
         if (!sym)
@@ -3006,6 +3028,8 @@ class Analyzer {
         return { kind: sym.sig.return };
       }
       case "builtin": {
+        if (scope.lookup(e.name))
+          throw new SemaError(`'${e.name}' is declared here, so the built-in ${e.name} cannot be used`, e.pos);
         for (const a of e.args)
           this.typeExpr(a, scope);
         switch (e.name) {
@@ -3030,14 +3054,17 @@ class Analyzer {
         if (!sym)
           throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
         this.res.symOf.set(e, sym);
-        if (sym.kind !== "var" && sym.kind !== "param" && sym.kind !== "proc") {
-          throw new SemaError(`cannot take address of '${e.name}'`, e.pos);
+        if (sym.kind === "label") {
+          if (e.target)
+            throw new SemaError(`label '${e.name}' has no elements or members`, e.pos);
+          this.res.labelTaken = true;
+          return { kind: "address" };
         }
         if (sym.kind === "proc")
           this.res.addressTaken.add(sym.proc);
         const t = e.target;
         if (t?.kind === "member")
-          this.typeMember(t, scope, true);
+          this.typeMember(t, scope);
         else if (t?.kind === "index") {
           const type = sym.kind === "proc" ? undefined : sym.decl.type;
           if (sym.kind === "proc" || !(hasElements(sym.decl) || type?.kind === "struct" && type.count !== undefined)) {
@@ -3126,11 +3153,6 @@ function scalarOf(t, pos, allowScalarOnly) {
     return t.element;
   }
   return t.kind;
-}
-function toResolved(t) {
-  if (t.kind === "array")
-    return { kind: "array", element: t.element, size: t.size };
-  return { kind: t.kind };
 }
 function promote(l, r, pos) {
   const lk = scalarKindOf(l, pos);
@@ -3849,8 +3871,8 @@ class Usage {
     return { noRegister: lost || kinds.has("label"), exits, touched, written, outside };
   }
   unwinds(from) {
-    const { unwinds, publicLabels } = this.res;
-    return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) || publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p));
+    const { unwinds, publicLabels, labelTaken, leaves } = this.res;
+    return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) || publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p)) || labelTaken && [...this.byProc.keys()].some((p) => (isElsewhere(p) || leaves.has(p)) && canReach(this.res, from, p));
   }
   callsBack(from, to) {
     const external = [...this.byProc.keys()].some((p) => (isElsewhere(p) || this.res.leaves.has(p)) && canReach(this.res, from, p));
@@ -5268,9 +5290,6 @@ class Codegen {
     const at = this.locate(e);
     if (!at)
       return null;
-    if (e.kind === "ref" && at.decl.type.kind === "array") {
-      throw new CodegenError(`cannot read whole array '${e.name}'`, e.pos);
-    }
     const known = this.fixedOffset(at);
     return known === null ? null : { label: offset(this.labels.ofDecl(at.decl), known), width: at.width };
   }
@@ -6318,7 +6337,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 11:10:50";
+var BUILD_TIME = "2026-12-28 11:29:02";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
