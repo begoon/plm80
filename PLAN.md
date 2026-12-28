@@ -70,16 +70,90 @@ limit, and 11 differ:
 - [x] `IF` and `DO WHILE` test the lowest bit
 - [x] `DATA`, `(*)` sizes, `AT (.X)`, addresses in `INITIAL`, `MEMORY`, `DOUBLE`, `LABEL`
 - [x] `DECLARE` inside `DO`, modules (`NAME: DO; ... END;`), nested procedures
-- [ ] `$` control lines, `$INCLUDE`, `PUBLIC` / `EXTERNAL`
-- [ ] `STACKPTR`, `PLUS` / `MINUS`, CPU flags
 
-## 7. Later
+## 7. Speed
 
 - [x] Loop variables in registers, for inner and outer loops
-- [ ] Share static slots between procedures that are never active together
 
-## Open question
+# Further work
 
-- Byte `+` / `-` widen when assigned to a word (`W = B1 + B2`); Intel PL/M-80
-  wraps at 8 bits. No program tried so far depends on it. (One depended on
-  `X := X + 1` wrapping inside a larger expression, which it now does.)
+Nothing below is started. Sections A to C are in the order suggested; the rest
+can be picked in any order.
+
+The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3).
+None compiles yet. With control lines and `PUBLIC` / `EXTERNAL` imitated by a
+script, 20 did, and the others stopped first at the causes counted here. A file
+can have more behind the first one.
+
+## A. Finish the original sources
+
+- [ ] Control lines: skip `$TITLE`, `$PAGE` and the like; `$INCLUDE (:F1:NAME)`
+      with the drive ignored and the case of the file name not significant
+      (Ctrl-Z ends the included file, not the program); `$IF` / `$SET`
+- [ ] `PUBLIC` and `EXTERNAL`, accepted in a single file at first
+- [ ] `STACKPTR`, to read and to assign (10 files)
+- [ ] A comment opened inside `LITERALLY '/*'`, used to switch code off (up to
+      10 files)
+- [ ] `.NAME` of a procedure or label, also in `DATA` (7 files)
+- [ ] An array name without an index means element 0 (4 files, and
+      `super-d-numbers`)
+- [ ] `CARRY`, `ZERO`, `SIGN`, `PARITY`, `PLUS`, `MINUS`, `SCL`, `SCR` (7 files).
+      The hard one: they see the flags of the instruction before, so the order
+      Intel's compiler generates matters, and the peephole pass must keep it
+- [ ] `CALL` through an address variable
+- [ ] Labels that belong to their `DO` block instead of the whole procedure
+- [ ] `DATA` stored between the procedures, for programs that look for a
+      procedure behind it (`cycle-detection`)
+
+Done when the CP/M 2.2 tools (`ED`, `PIP`, `STAT`, `SUBMIT`, `LOAD`) compile and
+do their job under a CP/M emulator.
+
+## B. Programs of several files
+
+- [ ] `plm80 A.plm B.plm`: check `EXTERNAL` against `PUBLIC` and write one asm
+      file. This needs no linker and still allows optimizing across files
+- [ ] A `--cpm` option: origin `100H`, stack from address 6, return to CP/M at
+      the end instead of `HLT`
+
+## C. Trust
+
+- [ ] Keep a runner for the Rosetta programs in the repository: it downloads
+      them, runs them on the simulator with a small CP/M, and compares the
+      output. Today it is a set of throw-away scripts
+- [ ] Give that CP/M a command line and files, to check the five programs that
+      need them
+- [ ] A jump from a procedure to a label of the main program leaves the return
+      address on the stack (two bytes each time, measured), so doing it in a loop
+      uses the stack up. Intel sets
+      the stack pointer again at such a label
+
+## D. Smaller, faster code
+
+- [ ] Measure first: add two or three of the larger CP/M programs to the
+      benchmarks, as the present ones are all small loops
+- [ ] First argument in a register for procedures that use it at once, instead
+      of storing and loading a slot
+- [ ] Remember register contents across labels with a single way in
+- [ ] Merge equal tails of procedures and equal constant lists
+- Not worth it now: sharing slots between procedures that are never active
+  together. Estimated on 173 programs it saves 5 bytes for a typical one and 16%
+  of the procedure variables in all, and it breaks programs that expect a local
+  variable to keep its value between calls
+
+## E. Comfort
+
+- [ ] Listing with PL/M lines, addresses and code side by side
+- [ ] Errors that show the source line and suggest a similar name; more than one
+      error per run
+- [ ] Warnings: `IF X AND 80H` (never true), a variable never set, code after
+      `RETURN`, an index past the end of an array
+- [ ] Editor support: diagnostics first, then go to definition
+
+## F. Open questions
+
+- `W = B1 + B2` keeps the carry; Intel wraps at 8 bits. No program tried so far
+  depends on it. Changing it would match Intel but break programs written for
+  this compiler; an `--intel` option is a middle way.
+- Whole arrays as arguments and results in several registers are in the README
+  roadmap. None of the 258 sources tried stopped for lack of either, so they
+  can wait.
