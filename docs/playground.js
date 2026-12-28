@@ -1081,6 +1081,8 @@ function tokenize(source) {
   };
   while (i < source.length) {
     const c = source[i];
+    if (c === "\x1A")
+      break;
     if (c === " " || c === "\t" || c === "\r" || c === `
 `) {
       advance();
@@ -1188,39 +1190,75 @@ function isIdent(c) {
 function preprocess(tokens) {
   const macros = new Map;
   const out = [];
-  let i = 0;
-  while (i < tokens.length) {
-    if (isLiterallyDecl(tokens, i)) {
-      const name = tokens[i + 1].text;
-      const body = tokens[i + 3].text;
-      const bodyTokens = tokenize(body);
-      bodyTokens.pop();
-      macros.set(name, bodyTokens);
-      i += 5;
+  let inDeclare = false, lead = null, written = 0, depth = 0;
+  for (let i = 0;i < tokens.length; i++) {
+    const expanded = expand(tokens[i], macros, new Set);
+    if (!inDeclare) {
+      const last = expanded.at(-1);
+      if (!isKw(last, "DECLARE")) {
+        out.push(...expanded);
+        continue;
+      }
+      out.push(...expanded.slice(0, -1));
+      inDeclare = true;
+      lead = last;
+      written = depth = 0;
       continue;
     }
-    for (const et of expand(tokens[i], macros, new Set))
-      out.push(et);
-    i++;
+    if (lead && tokens[i].kind === "ident" && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
+      const word = expand(tokens[i + 1], macros, new Set);
+      if (word.length === 1 && isKw(word[0], "LITERALLY")) {
+        const body = tokenize(tokens[i + 2].text);
+        body.pop();
+        macros.set(tokens[i].text, body);
+        i += 3;
+        if (tokens[i].text === ";") {
+          if (written > 0)
+            out.push(tokens[i]);
+          inDeclare = false;
+        }
+        continue;
+      }
+    }
+    if (lead) {
+      out.push(lead);
+      lead = null;
+      written++;
+    }
+    for (const t of expanded) {
+      if (t.kind === "punct" && t.text === "(")
+        depth++;
+      if (t.kind === "punct" && t.text === ")")
+        depth--;
+      if (inDeclare && depth === 0 && isEnd(t)) {
+        if (t.text === ",") {
+          lead = t;
+          continue;
+        }
+        inDeclare = false;
+      }
+      if (lead) {
+        out.push(lead);
+        lead = null;
+        written++;
+      }
+      out.push(t);
+    }
   }
   return out;
 }
-function isLiterallyDecl(tokens, i) {
-  return tokens[i]?.kind === "kw" && tokens[i].keyword === "DECLARE" && tokens[i + 1]?.kind === "ident" && tokens[i + 2]?.kind === "kw" && tokens[i + 2].keyword === "LITERALLY" && tokens[i + 3]?.kind === "string" && tokens[i + 4]?.kind === "punct" && tokens[i + 4].text === ";";
+function isKw(t, keyword) {
+  return t?.kind === "kw" && t.keyword === keyword;
+}
+function isEnd(t) {
+  return t?.kind === "punct" && (t.text === "," || t.text === ";");
 }
 function expand(tok, macros, seen) {
   if (tok.kind !== "ident" || !macros.has(tok.text) || seen.has(tok.text)) {
     return [tok];
   }
-  const body = macros.get(tok.text);
-  const next = new Set(seen);
-  next.add(tok.text);
-  const result = [];
-  for (const bt of body) {
-    for (const et of expand(bt, macros, next))
-      result.push(et);
-  }
-  return result;
+  const next = new Set(seen).add(tok.text);
+  return macros.get(tok.text).flatMap((t) => expand({ ...t, pos: tok.pos }, macros, next));
 }
 
 // src/parser.ts
@@ -1291,10 +1329,23 @@ class Parser {
   program() {
     const pos = this.at().pos;
     const items = [];
-    while (!this.eof()) {
-      this.collectItem(items);
+    let origin;
+    while (!this.eof() && !this.atEndMark()) {
+      const t = this.at();
+      if (t.kind === "number" && this.isPunct(":", 1)) {
+        if (origin !== undefined || items.some((it) => it.kind !== "decl")) {
+          throw new ParseError(`the origin '${t.text}:' must come before the first procedure and statement`, t.pos);
+        }
+        origin = this.numValue(t);
+        this.i += 2;
+      } else
+        this.collectItem(items);
     }
-    return { kind: "program", items, pos };
+    return { kind: "program", items, pos, ...origin !== undefined ? { origin } : {} };
+  }
+  atEndMark() {
+    const next = this.peek(1);
+    return this.at().kind === "ident" && this.at().text === "EOF" && !(next.kind === "punct" && [":", "=", ",", "(", "."].includes(next.text));
   }
   collectItem(out) {
     if (this.isKw("DECLARE")) {
@@ -1420,31 +1471,34 @@ class Parser {
   }
   declarations(out) {
     const kw = this.eatKw("DECLARE");
+    this.declaration(out, kw);
+    while (this.isPunct(",")) {
+      this.eatPunct(",");
+      this.declaration(out, kw);
+    }
+    this.eatPunct(";");
+  }
+  declaredName() {
+    const { text, pos } = this.eatIdent();
+    if (!this.isKw("BASED"))
+      return { name: text, pos };
+    this.eatKw("BASED");
+    return { name: text, based: this.eatIdent().text, pos };
+  }
+  declaration(out, kw) {
     const names = [];
     if (this.isPunct("(")) {
       this.eatPunct("(");
-      const first = this.eatIdent();
-      names.push({ name: first.text, pos: first.pos });
+      names.push(this.declaredName());
       while (this.isPunct(",")) {
         this.eatPunct(",");
-        const nx = this.eatIdent();
-        names.push({ name: nx.text, pos: nx.pos });
+        names.push(this.declaredName());
       }
       this.eatPunct(")");
-    } else {
-      const first = this.eatIdent();
-      names.push({ name: first.text, pos: first.pos });
-    }
-    let based;
-    if (this.isKw("BASED")) {
-      this.eatKw("BASED");
-      based = this.eatIdent().text;
-      if (names.length > 1) {
-        throw new ParseError(`BASED not allowed with multi-name DECLARE; declare names separately`, kw.pos);
-      }
-    }
+    } else
+      names.push(this.declaredName());
     const type = this.typeSpec(this.dimension());
-    if (based !== undefined && (this.isKw("AT") || this.isKw("INITIAL"))) {
+    if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL"))) {
       throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
     }
     let initial;
@@ -1460,28 +1514,39 @@ class Parser {
       if (at !== undefined)
         throw new ParseError(`INITIAL cannot combine with AT`, kw.pos);
       this.eatKw("INITIAL");
-      this.eatPunct("(");
-      initial = [this.expression()];
-      while (this.isPunct(",")) {
-        this.eatPunct(",");
-        initial.push(this.expression());
+      initial = this.constantList();
+      if (names.length > 1 && (type.kind === "array" || type.kind === "struct" || initial.some((e) => e.kind === "str" && e.value.length > 1))) {
+        throw new ParseError(`INITIAL with several names is only for scalars; declare names separately`, kw.pos);
       }
-      this.eatPunct(")");
-      if (names.length > 1) {
-        throw new ParseError(`INITIAL not allowed with multi-name DECLARE; declare names separately`, kw.pos);
-      }
+      const room = type.kind === "array" || type.kind === "struct" ? Infinity : names.length;
+      if (initial.length > room)
+        throw new ParseError(`too many INITIAL values: ${initial.length} for ${room}`, kw.pos);
     }
-    this.eatPunct(";");
-    for (const n of names) {
+    for (const [i, n] of names.entries()) {
       const base = { kind: "decl", name: n.name, type, pos: n.pos };
-      if (initial)
-        base.initial = initial;
+      const values = names.length > 1 ? initial?.slice(i, i + 1) : initial;
+      if (values && values.length > 0)
+        base.initial = values;
       if (at !== undefined)
         base.at = at;
-      if (based !== undefined)
-        base.based = based;
+      if (n.based !== undefined)
+        base.based = n.based;
       out.push(base);
     }
+  }
+  constantList() {
+    const values = [];
+    do {
+      this.eatPunct(values.length === 0 ? "(" : ",");
+      const t = this.at();
+      if (t.kind === "string" && (this.isPunct(",", 1) || this.isPunct(")", 1))) {
+        this.i++;
+        values.push({ kind: "str", value: t.text, pos: t.pos });
+      } else
+        values.push(this.expression());
+    } while (this.isPunct(","));
+    this.eatPunct(")");
+    return values;
   }
   isBuiltin(name) {
     return name === "LOW" || name === "HIGH" || name === "SHR" || name === "SHL" || name === "ROR" || name === "ROL";
@@ -1724,9 +1789,14 @@ class Parser {
       this.eatKw("TO");
     } else
       this.eatKw("GOTO");
-    const label = this.eatIdent();
+    const to = this.at();
+    const address = to.kind === "number" ? this.numValue(to) : undefined;
+    if (address === undefined)
+      this.eatIdent();
+    else
+      this.i++;
     this.eatPunct(";");
-    return { kind: "goto", label: label.text, pos: kw.pos };
+    return { kind: "goto", label: to.text, pos: kw.pos, ...address !== undefined ? { address } : {} };
   }
   assignStmt() {
     const first = this.lvalue();
@@ -1769,7 +1839,26 @@ class Parser {
     };
   }
   expression() {
-    return this.orExpr();
+    const e = this.orExpr();
+    if (!this.isPunct(":="))
+      return e;
+    const { pos } = this.eatPunct(":=");
+    return { kind: "embed", target: this.asTarget(e, pos), value: this.expression(), pos };
+  }
+  asTarget(e, pos) {
+    if (e.kind === "ref" || e.kind === "index" || e.kind === "member")
+      return e;
+    if (e.kind === "call" && e.args.length === 1)
+      return { kind: "index", name: e.name, index: e.args[0], pos: e.pos };
+    throw new ParseError(`expected a variable before ':='`, pos);
+  }
+  charValue(t) {
+    if (t.text.length === 0 || t.text.length > 2)
+      return { kind: "str", value: t.text, pos: t.pos };
+    const codes = [...t.text].map((c) => c.charCodeAt(0));
+    if (codes.some((c) => c > 255))
+      throw new ParseError(`'${t.text}' has no 8-bit character code`, t.pos);
+    return { kind: "num", value: codes.reduce((n, c) => n << 8 | c), pos: t.pos };
   }
   orExpr() {
     let lhs = this.andExpr();
@@ -1859,11 +1948,18 @@ class Parser {
     }
     if (t.kind === "string") {
       this.i++;
-      return { kind: "str", value: t.text, pos: t.pos };
+      return this.charValue(t);
     }
     if (this.isPunct(".")) {
       const dot = this.at();
       this.eatPunct(".");
+      if (this.isPunct("("))
+        return { kind: "list", values: this.constantList(), pos: dot.pos };
+      const text = this.at();
+      if (text.kind === "string") {
+        this.i++;
+        return { kind: "list", values: [{ kind: "str", value: text.text, pos: text.pos }], pos: dot.pos };
+      }
       const target = this.lvalue();
       return {
         kind: "addrOf",
@@ -1982,6 +2078,7 @@ function analyze(program) {
     predeclared: new Map,
     constOf: new Map,
     baseOf: new Map,
+    leaves: new Set,
     memberOf: new Map
   };
   const a = new Analyzer(res);
@@ -2115,6 +2212,8 @@ class Analyzer {
       case "label":
         this.defineLabel(s.name, s.pos, scope);
         return;
+      case "decl":
+        throw new SemaError(`DECLARE of '${s.name}' inside DO is not supported yet; move it to the enclosing procedure`, s.pos);
       case "if":
         this.hoistLabels(s.then, scope);
         if (s.else)
@@ -2173,7 +2272,8 @@ class Analyzer {
       if (item.kind === "proc") {
         throw new SemaError(`nested procedures not supported in v0`, item.pos);
       }
-      this.hoistLabels(item, procScope);
+      if (item.kind !== "decl")
+        this.hoistLabels(item, procScope);
     }
     const sig = proc.returnType ? { params: paramKinds, return: proc.returnType } : { params: paramKinds };
     this.res.sigOf.set(proc, sig);
@@ -2342,6 +2442,17 @@ class Analyzer {
         }
         return;
       case "goto": {
+        if (s.address !== undefined) {
+          if (enclosingProc?.interrupt !== undefined) {
+            throw new SemaError(`an INTERRUPT procedure cannot jump to an address; it would never return`, s.pos);
+          }
+          if (enclosingProc && s.address !== 0 && enclosingProc.params.length > 2) {
+            throw new SemaError(`GO TO ${s.label} passes on the parameters of '${enclosingProc.name}' in BC and DE; there can be only two`, s.pos);
+          }
+          if (enclosingProc)
+            this.res.leaves.add(enclosingProc);
+          return;
+        }
         const sym = scope.lookup(s.label);
         if (!sym || sym.kind !== "label") {
           throw new SemaError(`undefined label '${s.label}'`, s.pos);
@@ -2351,36 +2462,40 @@ class Analyzer {
     }
   }
   checkAssign(s, scope) {
-    for (const t of s.targets) {
-      const sym = scope.lookup(t.name);
-      if (!sym && t.name === "OUTPUT" && t.kind === "index") {
-        this.typeExpr(t.index, scope);
-        this.res.predeclared.set(t, "OUTPUT");
-        continue;
+    for (const t of s.targets)
+      this.checkTarget(t, scope);
+    this.typeExpr(s.value, scope);
+  }
+  checkTarget(t, scope) {
+    const sym = scope.lookup(t.name);
+    if (!sym && t.name === "OUTPUT" && t.kind === "index") {
+      this.typeExpr(t.index, scope);
+      this.res.predeclared.set(t, "OUTPUT");
+      return null;
+    }
+    if (!sym)
+      throw new SemaError(`undefined variable '${t.name}'`, t.pos);
+    if (sym.kind === "proc")
+      throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
+    if (sym.kind === "label")
+      throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
+    this.res.symOf.set(t, sym);
+    if (t.kind === "member") {
+      return this.typeMember(t, scope, false);
+    } else if (sym.decl.type.kind === "struct") {
+      throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
+    } else if (t.kind === "index") {
+      if (!hasElements(sym.decl)) {
+        throw new SemaError(`'${t.name}' is not an array`, t.pos);
       }
-      if (!sym)
-        throw new SemaError(`undefined variable '${t.name}'`, t.pos);
-      if (sym.kind === "proc")
-        throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
-      if (sym.kind === "label")
-        throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
-      this.res.symOf.set(t, sym);
-      if (t.kind === "member") {
-        this.typeMember(t, scope, false);
-      } else if (sym.decl.type.kind === "struct") {
-        throw new SemaError(`assign to a member of structure '${t.name}', not to all of it`, t.pos);
-      } else if (t.kind === "index") {
-        if (sym.decl.type.kind !== "array") {
-          throw new SemaError(`'${t.name}' is not an array`, t.pos);
-        }
-        this.typeExpr(t.index, scope);
-      } else {
-        if (sym.decl.type.kind === "array") {
-          throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
-        }
+      this.typeExpr(t.index, scope);
+    } else {
+      if (sym.decl.type.kind === "array") {
+        throw new SemaError(`cannot assign to whole array '${t.name}'`, t.pos);
       }
     }
-    this.typeExpr(s.value, scope);
+    const { type } = sym.decl;
+    return type.kind === "array" ? type.element : type.kind;
   }
   typeMember(e, scope, forAddress) {
     const sym = scope.lookup(e.name);
@@ -2507,10 +2622,10 @@ class Analyzer {
           throw new SemaError(`'${e.name}' is not indexable`, e.pos);
         }
         this.res.symOf.set(e, sym);
-        if (sym.decl.type.kind !== "array")
+        if (!hasElements(sym.decl))
           throw new SemaError(`'${e.name}' is not an array`, e.pos);
         this.typeExpr(e.index, scope);
-        return { kind: sym.decl.type.element };
+        return { kind: elementOf(sym.decl.type) };
       }
       case "call": {
         const sym = scope.lookup(e.name);
@@ -2521,14 +2636,14 @@ class Analyzer {
           throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
         this.res.symOf.set(e, sym);
         if (sym.kind === "var" || sym.kind === "param") {
-          if (sym.decl.type.kind !== "array") {
+          if (!hasElements(sym.decl)) {
             throw new SemaError(`'${e.name}' is not indexable`, e.pos);
           }
           if (e.args.length !== 1) {
             throw new SemaError(`array '${e.name}' requires a single index`, e.pos);
           }
           this.typeExpr(e.args[0], scope);
-          return { kind: sym.decl.type.element };
+          return { kind: elementOf(sym.decl.type) };
         }
         if (sym.kind !== "proc") {
           throw new SemaError(`'${e.name}' is not callable`, e.pos);
@@ -2578,13 +2693,23 @@ class Analyzer {
           this.typeMember(t, scope, true);
         else if (t?.kind === "index") {
           const type = sym.kind === "proc" ? undefined : sym.decl.type;
-          if (type?.kind !== "array" && !(type?.kind === "struct" && type.count !== undefined)) {
+          if (sym.kind === "proc" || !(hasElements(sym.decl) || type?.kind === "struct" && type.count !== undefined)) {
             throw new SemaError(`'${e.name}' is not an array`, e.pos);
           }
           this.res.symOf.set(t, sym);
           this.typeExpr(t.index, scope);
         }
         return { kind: "address" };
+      }
+      case "list":
+        for (const v of e.values)
+          this.typeExpr(v, scope);
+        return { kind: "address" };
+      case "embed": {
+        const target = this.checkTarget(e.target, scope);
+        if (target === null)
+          throw new SemaError(`cannot use := with OUTPUT`, e.pos);
+        return promote({ kind: target }, this.typeExpr(e.value, scope), e.pos);
       }
       case "un":
         return this.typeExpr(e.arg, scope);
@@ -2622,6 +2747,14 @@ function canReach(res, from, to, seen = new Set) {
       return true;
   }
   return false;
+}
+function hasElements(d) {
+  return d.type.kind === "array" || d.type.kind !== "struct" && d.based !== undefined;
+}
+function elementOf(t) {
+  if (t.kind === "struct")
+    throw new Error("internal: a structure has no element type");
+  return t.kind === "array" ? t.element : t.kind;
 }
 function extentOf(t) {
   switch (t.kind) {
@@ -3212,6 +3345,7 @@ class Usage {
   usedIn = new Map;
   outlives = new Set;
   byProc = new Map;
+  pinned = new Set;
   shared = new Set;
   constructor(program, res) {
     this.res = res;
@@ -3222,17 +3356,41 @@ class Usage {
       if (decl)
         this.addressed.add(decl);
     }
+    this.findPinned(program.items, res.global);
+    for (const [proc, scope] of res.scopeOf)
+      this.findPinned(proc.body, scope);
     this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
     for (const [proc, scope] of res.scopeOf)
       this.findCounters(proc.body, scope);
     for (const [proc, scope] of res.scopeOf)
       this.byProc.set(proc, this.direct(proc.body, scope).touched);
     this.findShared(program);
+    for (const proc of res.leaves) {
+      for (const it of proc.body)
+        if (it.kind === "decl" && proc.params.includes(it.name))
+          this.outlives.add(it);
+    }
     for (const [proc, decls] of this.byProc) {
       if (proc.reentrant) {
         for (const d of decls)
           if (!proc.body.includes(d))
             this.outlives.add(d);
+      }
+    }
+  }
+  findPinned(items, scope) {
+    for (const node of nodes(items)) {
+      if (node.kind !== "call")
+        continue;
+      const call = node, callee = scope.lookup(call.name);
+      if (callee?.kind === "proc" && !callee.proc.regs && !callee.proc.reentrant)
+        continue;
+      for (const e of nodes(call.args)) {
+        if (e.kind !== "embed")
+          continue;
+        const decl = this.declOf(this.res.symOf.get(e.target));
+        if (decl)
+          this.pinned.add(decl);
       }
     }
   }
@@ -3251,7 +3409,7 @@ class Usage {
         this.shared.add(d);
   }
   isPrivate(d) {
-    return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d);
+    return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d) && !this.pinned.has(d);
   }
   isCounterOnly(d) {
     return this.isPrivate(d) && !this.outlives.has(d);
@@ -3296,7 +3454,7 @@ class Usage {
     return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
   }
   callsBack(from, to) {
-    const external = [...this.byProc.keys()].some((p) => p.at !== undefined && canReach(this.res, from, p));
+    const external = [...this.byProc.keys()].some((p) => (p.at !== undefined || this.res.leaves.has(p)) && canReach(this.res, from, p));
     return external && [...this.res.addressTaken].some((p) => canReach(this.res, p, to));
   }
   direct(items, scope) {
@@ -3317,8 +3475,9 @@ class Usage {
         const counter = this.declOf(scope.lookup(s.var));
         if (counter)
           written.add(counter);
-      } else if (s.kind === "assign") {
-        for (const t of s.targets) {
+      } else if (s.kind === "assign" || node.kind === "embed") {
+        const { targets, target } = node;
+        for (const t of targets ?? [target]) {
           const decl = this.declOf(this.res.symOf.get(t));
           if (decl)
             written.add(decl);
@@ -3367,6 +3526,7 @@ class Codegen {
   loopRegs = new Map;
   counters = new Set;
   interruptEnd = null;
+  lists = new Map;
   nestedCycles = 0;
   constructor(program, res, opts) {
     this.program = program;
@@ -3377,7 +3537,7 @@ class Codegen {
     this.shared = new Set([...this.absoluteDecls(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
   }
   run() {
-    const origin = this.opts.origin ?? 256;
+    const origin = this.opts.origin ?? this.program.origin ?? 256;
     this.text(`; generated by plm-80`);
     this.emitAbsoluteEqus();
     this.emitVectors(origin);
@@ -3531,10 +3691,7 @@ class Codegen {
             let used = 0;
             for (const e of d.initial) {
               if (e.kind === "str") {
-                if (e.value.includes('"')) {
-                  throw new CodegenError(`string INITIAL containing '"' is not yet supported`, e.pos);
-                }
-                parts.push(`"${e.value}"`);
+                parts.push(...textItems(e.value));
                 used += e.value.length;
               } else {
                 parts.push(this.constByte(e, d.pos));
@@ -3557,6 +3714,9 @@ class Codegen {
         }
       }
     };
+    for (const [e, label] of this.lists)
+      if (e.kind === "list")
+        this.emitList(label, e.values);
     for (const d of this.topDecls)
       emitDecl(d);
     for (const proc of this.procs) {
@@ -3567,6 +3727,23 @@ class Codegen {
           continue;
         emitDecl(item);
       }
+    }
+  }
+  emitList(label, values) {
+    this.label(label);
+    for (const v of values) {
+      if (v.kind === "str") {
+        if (v.value !== "")
+          this.ins("db", ...textItems(v.value));
+        continue;
+      }
+      const text = this.constText(v, "word"), n = this.fold(v, "word");
+      if (text === null)
+        throw new CodegenError(`expected a constant`, v.pos);
+      if (n !== null && n <= 255)
+        this.ins("db", hex8(n));
+      else
+        this.ins("dw", text);
     }
   }
   emitStructData(d, t, label) {
@@ -3597,6 +3774,8 @@ class Codegen {
       this.ins("ds", String(size - used));
   }
   constByte(e, where) {
+    if (e.kind === "str" && e.value.length > 0 && e.value.length <= 1)
+      e = charsToNumber(e);
     if (e.kind !== "num")
       throw new CodegenError("INITIAL must be a numeric literal in v0", where);
     if (e.value < 0 || e.value > 255)
@@ -3604,6 +3783,8 @@ class Codegen {
     return hex8(e.value);
   }
   constWord(e, where) {
+    if (e.kind === "str" && e.value.length > 0 && e.value.length <= 2)
+      e = charsToNumber(e);
     if (e.kind !== "num")
       throw new CodegenError("INITIAL must be a numeric literal in v0", where);
     if (e.value < 0 || e.value > 65535)
@@ -3662,8 +3843,25 @@ class Codegen {
         return;
       case "goto":
         this.spill();
+        if (s.address !== undefined) {
+          this.passParams();
+          this.ins("jmp", hex16(s.address));
+          return;
+        }
         this.ins("jmp", this.userLabel(s.label, s.pos));
         return;
+    }
+  }
+  passParams() {
+    const proc = this.currentProc;
+    if (!proc || proc.params.length > 2)
+      return;
+    const scope = this.res.scopeOf.get(proc);
+    for (const i of [...proc.params.keys()].reverse()) {
+      const sym = scope.lookupLocal(proc.params[i]);
+      const byte = this.res.sigOf.get(proc).params[i] === "byte";
+      this.ins(byte ? "lda" : "lhld", this.labels.ofSym(sym));
+      this.moveToReg(byte ? "byte" : "word", i === 0 ? byte ? "C" : "BC" : byte ? "E" : "DE", proc.pos);
     }
   }
   emitBody(items) {
@@ -3679,25 +3877,58 @@ class Codegen {
     }
     const types = s.targets.map((t) => this.targetWidth(t));
     const width = types.includes("word") ? "word" : "byte";
-    this.evalValue(s.value, width);
-    s.targets.forEach((t, i) => {
-      const place = this.place(t), reg = this.inReg(t), port = this.isPort(t);
-      const keep = !place && !reg && !port && i < s.targets.length - 1;
-      if (keep)
-        this.ins("push", width === "word" ? "h" : "psw");
-      if (width === "word" && types[i] === "byte")
-        this.wordToByte();
-      if (port)
-        this.output(t);
-      else if (reg)
-        this.toReg();
-      else if (place)
-        this.ins(types[i] === "byte" ? "sta" : "shld", place.label);
-      else
-        this.storeIndexed(t, types[i]);
-      if (keep)
-        this.ins("pop", width === "word" ? "h" : "psw");
+    this.checkLiteral(s.value, width);
+    this.assignTo(s.targets, s.value, width, false);
+  }
+  assignTo(targets, value, width, needed) {
+    const early = this.addressesFirst(targets, value);
+    this.evalExpr(value, width);
+    targets.forEach((t, i) => {
+      if (!early.has(t)) {
+        this.store(t, width, needed || i < targets.length - 1);
+        return;
+      }
+      const to = this.targetWidth(t);
+      if (width === "word")
+        this.ins("xchg");
+      this.ins("pop", "h");
+      this.ins("mov", "m", width === "word" ? "e" : "a");
+      if (to === "word") {
+        this.ins("inx", "h");
+        this.ins("mov", "m", "d");
+      }
+      if (width === "word")
+        this.ins("xchg");
     });
+  }
+  addressesFirst(targets, value) {
+    if (!this.assigns(value) && !targets.some((t) => this.assigns(t)))
+      return new Set;
+    const computed = targets.filter((t) => !this.isPort(t) && !this.inReg(t) && !this.place(t));
+    for (const t of [...computed].reverse()) {
+      this.emitAddr(this.locate(t));
+      this.ins("push", "h");
+    }
+    return new Set(computed);
+  }
+  store(t, from, needed) {
+    const to = this.targetWidth(t);
+    const place = this.place(t), reg = this.inReg(t), port = this.isPort(t);
+    const keep = !place && !reg && !port && needed;
+    if (keep)
+      this.ins("push", from === "word" ? "h" : "psw");
+    if (from === "word" && to === "byte")
+      this.wordToByte();
+    if (port)
+      this.output(t);
+    else if (reg)
+      this.toReg();
+    else if (place)
+      this.ins(to === "byte" ? "sta" : "shld", place.label);
+    else
+      this.storeIndexed(t, to);
+    if (keep)
+      this.ins("pop", from === "word" ? "h" : "psw");
   }
   isPort(t) {
     return this.res.predeclared.get(t) === "OUTPUT";
@@ -3754,7 +3985,10 @@ class Codegen {
     const el = this.locate(t);
     const c = this.fold(value, width);
     const from = this.place(value);
-    if (c !== null) {
+    if (c === null && (this.assigns(value) || this.assigns(t))) {
+      this.checkLiteral(value, width);
+      this.assignTo([t], value, width, false);
+    } else if (c !== null) {
       this.checkLiteral(value, width);
       this.emitAddr(el);
       this.ins("mvi", "m", hex8(c));
@@ -3836,7 +4070,7 @@ class Codegen {
     this.ins("mov", "m", inBC ? "b" : "d");
   }
   emitIf(s) {
-    if (!s.else && s.then.kind === "goto" && !(this.reg?.dirty && this.reg.needed)) {
+    if (!s.else && s.then.kind === "goto" && s.then.address === undefined && !(this.reg?.dirty && this.reg.needed)) {
       this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
       return;
     }
@@ -3853,7 +4087,7 @@ class Codegen {
   }
   emitWhile(s) {
     const always = this.fold(s.cond, "byte");
-    if (always === 0)
+    if (always !== null && (always & 1) === 0)
       return;
     const usage = this.usage.loop([s.cond, s.body], this.currentScope());
     this.emitLoop({ stmt: s, usage, counter: null, emit: () => {
@@ -4131,15 +4365,18 @@ class Codegen {
     }
     const proc = sym.proc;
     const widths = sym.sig.params.map((p) => p === "byte" ? "byte" : "word");
-    if (this.reg)
-      this.ins("push", "b");
     const frame = reenters(this.res, this.currentProc, proc) ? this.frameOf(proc) : null;
+    const early = proc.regs !== undefined || frame !== null;
+    if (this.reg && early)
+      this.ins("push", "b");
     if (frame)
       this.saveFrame(frame);
     if (proc.regs)
       this.emitRegArgs(args, widths, proc.regs, pos);
     else
       this.emitSlotArgs(proc, args, widths, frame !== null);
+    if (this.reg && !early)
+      this.ins("push", "b");
     this.ins("call", this.labels.ofProc(proc));
     if (frame)
       this.restoreFrame(frame, proc.returnType);
@@ -4172,7 +4409,7 @@ class Codegen {
       }
     } else {
       this.ins("lxi", "h", label);
-      this.repeat(size, "save", () => {
+      this.repeat(size, "save", "d", () => {
         this.ins("mov", "a", "m");
         this.ins("push", "psw");
         this.ins("inx", "sp");
@@ -4202,7 +4439,7 @@ class Codegen {
       if (result === "byte")
         this.ins("mov", "e", "a");
       this.ins("lxi", "h", offset(label, size - 1));
-      this.repeat(size, "restore", () => {
+      this.repeat(size, "restore", "b", () => {
         this.ins("dcx", "sp");
         this.ins("pop", "psw");
         this.ins("mov", "m", "a");
@@ -4214,20 +4451,20 @@ class Codegen {
     if (wide)
       this.ins("xchg");
   }
-  repeat(n, hint, body) {
+  repeat(n, hint, pair, body) {
     const loop = this.fresh(hint);
     if (n <= 256)
-      this.ins("mvi", "b", hex8(n));
+      this.ins("mvi", pair, hex8(n));
     else
-      this.ins("lxi", "b", hex16(n));
+      this.ins("lxi", pair, hex16(n));
     this.label(loop);
     body();
     if (n <= 256)
-      this.ins("dcr", "b");
+      this.ins("dcr", pair);
     else {
-      this.ins("dcx", "b");
-      this.ins("mov", "a", "b");
-      this.ins("ora", "c");
+      this.ins("dcx", pair);
+      this.ins("mov", "a", pair);
+      this.ins("ora", pair === "b" ? "c" : "e");
     }
     this.ins("jnz", loop);
   }
@@ -4447,6 +4684,12 @@ class Codegen {
     const c = this.fold(e, want);
     if (c !== null)
       return want === "byte" ? hex8(c) : hex16(c);
+    if (e.kind === "list") {
+      let label = this.lists.get(e);
+      if (!label)
+        this.lists.set(e, label = `L0_const${this.lists.size + 1}`);
+      return want === "byte" ? `low(${label})` : label;
+    }
     if (e.kind !== "addrOf")
       return null;
     const sym = this.res.symOf.get(e);
@@ -4527,7 +4770,10 @@ class Codegen {
     switch (e.kind) {
       case "num":
       case "str":
+      case "list":
         return false;
+      case "embed":
+        return !target || this.hasCall(e.value, target) || this.locate(e.target).terms.some((t) => this.hasCall(t.index, target));
       case "addrOf":
         return this.addressed(e)?.terms.some((t) => this.hasCall(t.index, target)) ?? false;
       case "member":
@@ -4549,6 +4795,12 @@ class Codegen {
         return e.args.some((a) => this.hasCall(a, target));
     }
   }
+  assigns(e) {
+    for (const node of nodes(e))
+      if (node.kind === "embed")
+        return true;
+    return false;
+  }
   readsPort(e) {
     for (const node of nodes(e))
       if (this.res.predeclared.get(node) === "INPUT")
@@ -4566,7 +4818,7 @@ class Codegen {
     const el = e.kind === "addrOf" ? this.addressed(e) : this.locate(e);
     if (el)
       return this.addrKeepsBC(el);
-    if (e.kind === "addrOf")
+    if (e.kind === "addrOf" || e.kind === "list")
       return true;
     if (e.kind === "un")
       return this.keepsBC(e.arg);
@@ -4714,8 +4966,15 @@ class Codegen {
           this.wordToByte();
         return;
       }
+      case "embed": {
+        const width = this.widthOf(e) === "word" ? "word" : want;
+        this.checkLiteral(e.value, this.targetWidth(e.target));
+        this.assignTo([e.target], e.value, width, true);
+        this.convert(width, want);
+        return;
+      }
       case "str":
-        throw new CodegenError(`string expressions not supported in v0`, e.pos);
+        throw new CodegenError(`a string used as a number must have one or two characters; for its address write .'text'`, e.pos);
       default:
         throw new CodegenError(`cannot evaluate '${e.kind}'`, e.pos);
     }
@@ -5060,7 +5319,7 @@ class Codegen {
       this.evalExpr(lhs, "word");
       return ["hl", "bc"];
     }
-    if (this.pairOf(lhs)) {
+    if (this.pairOf(lhs) && !this.assigns(rhs)) {
       this.evalExpr(rhs, "word");
       return ["bc", "hl"];
     }
@@ -5148,7 +5407,7 @@ class Codegen {
   condJump(e, target, when) {
     const c = this.fold(e, "byte");
     if (c !== null) {
-      if (c !== 0 === when)
+      if ((c & 1) === Number(when))
         this.ins("jmp", target);
       return;
     }
@@ -5157,11 +5416,11 @@ class Codegen {
       this.ins(when ? cc.yes : cc.no, target);
       return;
     }
-    if (e.kind === "un" && e.op === "NOT" && this.isBoolean(e.arg)) {
+    if (e.kind === "un" && e.op === "NOT") {
       this.condJump(e.arg, target, !when);
       return;
     }
-    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) && !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
+    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
       if (e.op === "OR" === when) {
         this.condJump(e.lhs, target, when);
         this.condJump(e.rhs, target, when);
@@ -5174,17 +5433,8 @@ class Codegen {
       return;
     }
     this.evalExpr(e, "byte");
-    this.ins("ora", "a");
-    this.ins(when ? "jnz" : "jz", target);
-  }
-  isBoolean(e) {
-    if (e.kind === "un")
-      return e.op === "NOT" && this.isBoolean(e.arg);
-    if (e.kind !== "bin")
-      return false;
-    if (RELATIONAL.has(e.op))
-      return true;
-    return (e.op === "AND" || e.op === "OR") && this.isBoolean(e.lhs) && this.isBoolean(e.rhs);
+    this.ins("rrc");
+    this.ins(when ? "jc" : "jnc", target);
   }
   compare(e) {
     let { op, lhs, rhs } = e;
@@ -5223,6 +5473,22 @@ class Codegen {
     }
     const swap = op === ">" || op === "<=";
     const strict = op === "<" || op === ">";
+    const yesNo = strict ? { yes: "jc", no: "jnc" } : { yes: "jnc", no: "jc" };
+    if (swap && (this.hasCall(lhs) || this.hasCall(rhs)) && !this.isConst(lhs) && !this.isConst(rhs)) {
+      this.evalExpr(lhs, width);
+      this.ins("push", width === "byte" ? "psw" : "h");
+      this.evalExpr(rhs, width);
+      this.ins("pop", "d");
+      if (width === "byte")
+        this.ins("cmp", "d");
+      else {
+        this.ins("mov", "a", "l");
+        this.ins("sub", "e");
+        this.ins("mov", "a", "h");
+        this.ins("sbb", "d");
+      }
+      return yesNo;
+    }
     const [a, b] = swap ? [rhs, lhs] : [lhs, rhs];
     if (width === "byte")
       this.ins("cmp", this.operandsByte(a, b));
@@ -5233,7 +5499,10 @@ class Codegen {
       this.ins("mov", "a", x[0]);
       this.ins("sbb", y[0]);
     }
-    return strict ? { yes: "jc", no: "jnc" } : { yes: "jnc", no: "jc" };
+    return yesNo;
+  }
+  isConst(e) {
+    return this.constText(e, "word") !== null;
   }
   compareEqualConst(e, n, width) {
     if (width === "byte") {
@@ -5504,6 +5773,12 @@ function offset(label, n) {
     return label;
   return v < 32768 ? `${label}+${v}` : `${label}-${65536 - v}`;
 }
+function textItems(text) {
+  return [...text.matchAll(/[^\x00-\x1f"]+|[^]/g)].map(([part]) => /^[\x00-\x1f"]/.test(part) ? hex8(part.charCodeAt(0)) : `"${part}"`);
+}
+function charsToNumber(e) {
+  return { kind: "num", value: [...e.value].reduce((n, c) => n << 8 | c.charCodeAt(0), 0), pos: e.pos };
+}
 function hex8(n) {
   const s = (n & 255).toString(16).toUpperCase().padStart(2, "0");
   return (s[0] >= "A" ? "0" : "") + s + "h";
@@ -5522,7 +5797,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 09:07:25";
+var BUILD_TIME = "2026-12-28 09:53:39";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
