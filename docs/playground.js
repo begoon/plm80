@@ -2306,6 +2306,11 @@ class Analyzer {
   checkAssign(s, scope) {
     for (const t of s.targets) {
       const sym = scope.lookup(t.name);
+      if (!sym && t.name === "OUTPUT" && t.kind === "index") {
+        this.typeExpr(t.index, scope);
+        this.res.predeclared.set(t, "OUTPUT");
+        continue;
+      }
       if (!sym)
         throw new SemaError(`undefined variable '${t.name}'`, t.pos);
       if (sym.kind === "proc")
@@ -2364,13 +2369,13 @@ class Analyzer {
     }
   }
   predeclaredFunction(e, scope) {
-    if (!["DEC", "LENGTH", "LAST", "SIZE"].includes(e.name))
+    if (!["DEC", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name))
       return null;
     this.checkArgCount(e, 1);
     const arg = e.args[0];
-    if (e.name === "DEC") {
+    if (e.name === "DEC" || e.name === "INPUT") {
       this.typeExpr(arg, scope);
-      this.res.predeclared.set(e, "DEC");
+      this.res.predeclared.set(e, e.name);
       return { kind: "byte" };
     }
     const { count, unit } = this.extent(arg, scope);
@@ -2662,10 +2667,12 @@ var CYCLES = {
   rnz: 8,
   rc: 8,
   rnc: 8,
-  pchl: 5
+  pchl: 5,
+  in: 10,
+  out: 10
 };
 var LONG = new Set(["lxi", "lda", "sta", "lhld", "shld", "jmp", "jz", "jnz", "jc", "jnc", "call"]);
-var IMMEDIATE = new Set(["mvi", "adi", "aci", "sui", "sbi", "ani", "ori", "xri", "cpi"]);
+var IMMEDIATE = new Set(["mvi", "adi", "aci", "sui", "sbi", "ani", "ori", "xri", "cpi", "in", "out"]);
 function cost(lines) {
   let cycles = 0, bytes = 0;
   for (const l of lines) {
@@ -2980,6 +2987,9 @@ function dropLoads(code, isVolatile) {
         return written("h");
       case "pop":
         return written(x === "psw" ? "a" : x);
+      case "in":
+        return written("a");
+      case "out":
       case "push":
       case "cmp":
       case "cpi":
@@ -3619,13 +3629,15 @@ class Codegen {
     const width = types.includes("word") ? "word" : "byte";
     this.evalValue(s.value, width);
     s.targets.forEach((t, i) => {
-      const place = this.place(t), reg = this.inReg(t);
-      const keep = !place && !reg && i < s.targets.length - 1;
+      const place = this.place(t), reg = this.inReg(t), port = this.isPort(t);
+      const keep = !place && !reg && !port && i < s.targets.length - 1;
       if (keep)
         this.ins("push", width === "word" ? "h" : "psw");
       if (width === "word" && types[i] === "byte")
         this.wordToByte();
-      if (reg)
+      if (port)
+        this.output(t);
+      else if (reg)
         this.toReg();
       else if (place)
         this.ins(types[i] === "byte" ? "sta" : "shld", place.label);
@@ -3635,7 +3647,26 @@ class Codegen {
         this.ins("pop", width === "word" ? "h" : "psw");
     });
   }
+  isPort(t) {
+    return this.res.predeclared.get(t) === "OUTPUT";
+  }
+  output(t) {
+    this.ins("out", this.portNumber(t.name, t.index));
+  }
+  portNumber(name, e) {
+    const n = this.fold(e, "word");
+    if (n === null)
+      throw new CodegenError(`the port number of ${name} must be a constant`, e.pos);
+    if (n > 255)
+      throw new CodegenError(`port number out of range: ${n}`, e.pos);
+    return hex8(n);
+  }
   emitSingleAssign(t, value) {
+    if (this.isPort(t)) {
+      this.evalValue(value, "byte");
+      this.output(t);
+      return;
+    }
     const width = this.targetWidth(t);
     const place = this.place(t), reg = this.inReg(t);
     const step = width === "byte" || reg ? this.smallStep(t, value, width) : 0;
@@ -3713,6 +3744,8 @@ class Codegen {
     return value.op === "+" ? n : -n;
   }
   targetWidth(t) {
+    if (this.isPort(t))
+      return "byte";
     const sym = this.res.symOf.get(t);
     if (!sym || sym.kind !== "var" && sym.kind !== "param") {
       throw new CodegenError(`cannot resolve assignment target '${t.name}'`, t.pos);
@@ -4364,10 +4397,18 @@ class Codegen {
         return e.args.some((a) => this.hasCall(a, target));
     }
   }
+  readsPort(e) {
+    for (const node of nodes(e))
+      if (this.res.predeclared.get(node) === "INPUT")
+        return true;
+    return false;
+  }
   isLeaf(e) {
     return this.fold(e, "word") !== null || this.inReg(e) || this.place(e) !== null;
   }
   keepsBC(e) {
+    if (this.res.predeclared.get(e) === "INPUT")
+      return true;
     if (this.isLeaf(e))
       return true;
     const el = e.kind === "addrOf" ? this.addressed(e) : this.locate(e);
@@ -4480,8 +4521,12 @@ class Codegen {
     switch (e.kind) {
       case "ref":
       case "call": {
-        if (e.kind === "call" && this.res.predeclared.has(e)) {
-          this.emitDecimal(e.args[0]);
+        const predeclared = this.res.predeclared.get(e);
+        if (e.kind === "call" && predeclared) {
+          if (predeclared === "DEC")
+            this.emitDecimal(e.args[0]);
+          else
+            this.ins("in", this.portNumber(e.name, e.args[0]));
           this.convert("byte", want);
           return;
         }
@@ -4964,7 +5009,7 @@ class Codegen {
       this.condJump(e.arg, target, !when);
       return;
     }
-    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) && !this.hasCall(e.rhs)) {
+    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) && !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
       if (e.op === "OR" === when) {
         this.condJump(e.lhs, target, when);
         this.condJump(e.rhs, target, when);
@@ -5311,7 +5356,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 08:36:00";
+var BUILD_TIME = "2026-12-28 08:47:03";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
