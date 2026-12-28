@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import {
-    nodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type Item, type LValue, type Member,
+    isFrameVar, ownNodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type Item, type LValue, type Member,
     type MemberRef, type PlmType, type Proc, type Program, type Stmt,
 } from "./ast.ts";
 
@@ -27,7 +27,7 @@ export type ProcSig = { params: ScalarKind[]; return?: ScalarKind };
 
 export class Scope {
     private readonly table = new Map<string, Sym>();
-    constructor(readonly parent: Scope | null, readonly kind: "global" | "proc") {}
+    constructor(readonly parent: Scope | null, readonly kind: "global" | "proc" | "block") {}
 
     define(name: string, sym: Sym): Sym | null {
         const existing = this.table.get(name);
@@ -45,7 +45,16 @@ export class Scope {
 export type Resolution = {
     global: Scope;
     scopeOf: Map<Proc, Scope>;
-    symOf: Map<Expr | LValue, Sym>;
+    // What names mean, also for the procedure of a CALL, the variable of an
+    // iterative DO and the target of a GO TO.
+    symOf: Map<Expr | LValue | Stmt, Sym>;
+    // All procedures, each before those nested in it.
+    procs: Proc[];
+    // Variables by the procedure they belong to, however deep in its blocks;
+    // null is the main program.
+    declsOf: Map<Proc | null, Decl[]>;
+    // MEMORY: whatever follows the program.
+    memory: Decl;
     typeOf: Map<Expr, ResolvedType>;
     sigOf: Map<Proc, ProcSig>;
     // Direct calls made by each procedure; the key null is the main program.
@@ -61,14 +70,14 @@ export type Resolution = {
     // outside; some are in both.
     inInterrupt: Set<Proc>;
     outsideInterrupt: Set<Proc>;
-    // Uses of the predeclared DEC, INPUT, MOVE, OUTPUT and TIME.
+    // Uses of the predeclared DEC, DOUBLE, INPUT, MOVE, OUTPUT and TIME.
     predeclared: Map<Expr | LValue | CallStmt, Predeclared>;
     // Values of LENGTH, LAST and SIZE.
     constOf: Map<Expr, number>;
 };
 
 // These names are not reserved: a program may declare its own instead.
-export type Predeclared = "DEC" | "INPUT" | "MOVE" | "OUTPUT" | "TIME";
+export type Predeclared = "DEC" | "DOUBLE" | "INPUT" | "MOVE" | "OUTPUT" | "TIME";
 const PREDECLARED_CALLS = new Map<string, { name: Predeclared; args: number }>([
     ["MOVE", { name: "MOVE", args: 3 }], ["TIME", { name: "TIME", args: 1 }],
 ]);
@@ -80,8 +89,16 @@ export class SemaError extends Error {
 }
 
 export function analyze(program: Program): Resolution {
+    const memory: Decl = {
+        kind: "decl", name: "MEMORY", type: { kind: "array", element: "byte", size: 0 }, pos: { line: 1, col: 1, offset: 0 },
+    };
+    const outermost = new Scope(null, "global");
+    outermost.define("MEMORY", { kind: "var", decl: memory, storage: "global" });
     const res: Resolution = {
-        global: new Scope(null, "global"),
+        global: new Scope(outermost, "global"),
+        procs: [],
+        declsOf: new Map([[null, []]]),
+        memory,
         scopeOf: new Map(),
         symOf: new Map(),
         typeOf: new Map(),
@@ -109,16 +126,17 @@ class Analyzer {
     constructor(private readonly res: Resolution) {}
 
     program(p: Program): void {
-        this.hoistDecls(p.items, this.res.global, "global");
-        for (const item of p.items) this.walkItem(item, this.res.global);
-        this.checkRecursion(p);
+        for (const item of p.items) this.hoistLabels(item, this.res.global);
+        this.hoist(p.items, this.res.global, null);
+        this.walkItems(p.items, this.res.global, null);
+        this.checkRecursion();
         this.checkInterrupts(p);
     }
 
     // An interrupt can arrive in the middle of any procedure, and variables
     // are static, so what runs inside one must not disturb what it interrupts.
     private checkInterrupts(p: Program): void {
-        const procs = p.items.filter((it) => it.kind === "proc");
+        const { procs } = this.res;
         const reach = (into: Set<Proc>, roots: Iterable<Proc>): void => {
             for (const root of roots) for (const q of procs) if (canReach(this.res, root, q)) into.add(q);
         };
@@ -147,7 +165,7 @@ class Analyzer {
                     enabling.pos,
                 );
             }
-            const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+            const own = !proc.regs && this.res.declsOf.get(proc)!.some(isFrameVar);
             if (own && !proc.reentrant && outsideInterrupt.has(proc)) {
                 throw new SemaError(
                     `procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` +
@@ -169,7 +187,7 @@ class Analyzer {
 
     // Parameters and locals are static, so a recursive call would overwrite
     // the caller's own variables unless codegen saves them (see `reenters`).
-    private checkRecursion(p: Program): void {
+    private checkRecursion(): void {
         for (const [caller, edges] of this.res.calls) {
             if (!caller) continue;
             for (const [callee, pos] of edges) {
@@ -178,29 +196,32 @@ class Analyzer {
                 throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
             }
         }
-        for (const proc of p.items) if (proc.kind === "proc" && proc.reentrant) this.checkReentrant(proc);
+        this.checkReentrant();
     }
 
     // All activations of a procedure keep their variables at the same address,
     // each while it is the innermost one.  So a pointer to a variable must not
     // be handed to a further activation, where it would mean another variable.
-    private checkReentrant(proc: Proc): void {
-        const own = new Set<Decl>(proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined) as Decl[]);
-        for (const d of own) {
-            if (d.initial) throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+    private checkReentrant(): void {
+        const ownerOf = new Map<Decl, Proc>();
+        for (const proc of this.res.procs) {
+            if (!proc.reentrant) continue;
+            for (const d of this.res.declsOf.get(proc)!) {
+                if (d.initial && !d.data) throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+                if (isFrameVar(d)) ownerOf.set(d, proc);
+            }
         }
-        const scope = this.res.scopeOf.get(proc)!;
-        for (const node of nodes(proc.body)) {
+        for (const node of this.res.procs.flatMap((p) => [...ownNodes(p.body)])) {
             if (node.kind !== "call") continue;
-            const call = node as CallStmt;
-            const callee = scope.lookup(call.name);
-            if (callee?.kind !== "proc" || !canReach(this.res, callee.proc, proc)) continue;
-            for (const arg of nodes(call.args)) {
+            const callee = this.res.symOf.get(node as CallStmt);
+            if (callee?.kind !== "proc") continue;
+            for (const arg of ownNodes((node as CallStmt).args)) {
                 if (arg.kind !== "addrOf") continue;
                 const sym = this.res.symOf.get(arg as Expr);
-                if ((sym?.kind === "var" || sym?.kind === "param") && own.has(sym.decl)) {
+                const owner = sym?.kind === "var" || sym?.kind === "param" ? ownerOf.get(sym.decl) : undefined;
+                if (owner && canReach(this.res, callee.proc, owner)) {
                     throw new SemaError(
-                        `cannot pass the address of '${sym.decl.name}' to a call that runs '${proc.name}' again; use a global variable`,
+                        `cannot pass the address of '${(arg as LValue).name}' to a call that runs '${owner.name}' again; use a global variable`,
                         (arg as Expr).pos,
                     );
                 }
@@ -208,12 +229,13 @@ class Analyzer {
         }
     }
 
-    private hoistDecls(items: Item[], scope: Scope, storage: Storage): void {
+    // Declares the variables and procedures of one block.
+    private hoist(items: Item[], scope: Scope, owner: Proc | null): void {
         for (const item of items) {
-            if (item.kind === "decl") {
-                this.defineVar(item, scope, item.at !== undefined ? "absolute" : storage);
-            } else if (item.kind === "proc") this.defineProc(item, scope);
-            else this.hoistLabels(item, scope);
+            if (item.kind === "proc") this.defineProc(item, scope);
+            if (item.kind !== "decl") continue;
+            this.defineVar(item, scope, item.at !== undefined ? "absolute" : owner ? "local" : "global", owner ?? undefined);
+            this.res.declsOf.get(owner)!.push(item);
         }
     }
 
@@ -236,8 +258,6 @@ class Analyzer {
     private hoistLabels(s: Item, scope: Scope): void {
         switch (s.kind) {
             case "label": this.defineLabel(s.name, s.pos, scope); return;
-            case "decl":
-                throw new SemaError(`DECLARE of '${s.name}' inside DO is not supported yet; move it to the enclosing procedure`, s.pos);
             case "if":
                 this.hoistLabels(s.then, scope);
                 if (s.else) this.hoistLabels(s.else, scope);
@@ -254,6 +274,9 @@ class Analyzer {
     private defineProc(proc: Proc, parent: Scope): void {
         const procScope = new Scope(parent, "proc");
         this.res.scopeOf.set(proc, procScope);
+        this.res.procs.push(proc);
+        const own: Decl[] = [];
+        this.res.declsOf.set(proc, own);
 
         const paramKinds: (ScalarKind | undefined)[] = new Array(proc.params.length).fill(undefined);
         for (const item of proc.body) {
@@ -272,21 +295,21 @@ class Analyzer {
 
         for (const item of proc.body) {
             if (item.kind !== "decl") continue;
+            own.push(item);
             const idx = proc.params.indexOf(item.name);
             if (idx >= 0) {
+                if (item.at !== undefined || item.initial) throw new SemaError(`parameter '${item.name}' cannot have AT, INITIAL or DATA`, item.pos);
                 const prev = procScope.define(item.name, {
                     kind: "param", decl: item, index: idx, proc,
                 });
                 if (prev) throw new SemaError(`duplicate parameter '${item.name}'`, item.pos);
             } else {
-                this.defineVar(item, procScope, "local", proc);
+                this.defineVar(item, procScope, item.at !== undefined ? "absolute" : "local", proc);
             }
         }
         for (const item of proc.body) {
-            if (item.kind === "proc") {
-                throw new SemaError(`nested procedures not supported in v0`, item.pos);
-            }
-            if (item.kind !== "decl") this.hoistLabels(item, procScope);
+            this.hoistLabels(item, procScope);
+            if (item.kind === "proc") this.defineProc(item, procScope);
         }
 
         const sig: ProcSig = proc.returnType
@@ -329,32 +352,28 @@ class Analyzer {
         this.res.baseOf.set(d, base);
     }
 
-    private walkItem(item: Item, scope: Scope): void {
-        if (item.kind === "decl") {
-            this.resolveBase(item, scope);
-            if (item.initial) {
-                for (const e of item.initial) this.typeExpr(e, scope);
-            }
-            return;
+    private walkItems(items: Item[], scope: Scope, owner: Proc | null): void {
+        for (const item of items) {
+            if (item.kind === "decl") {
+                this.resolveBase(item, scope);
+                if (item.at) this.typeExpr(item.at, scope);
+                for (const e of item.initial ?? []) this.typeExpr(e, scope);
+            } else if (item.kind === "proc") {
+                const { caller } = this;
+                this.caller = item;
+                this.walkItems(item.body, this.res.scopeOf.get(item)!, item);
+                this.caller = caller;
+            } else this.walkStmt(item, scope, owner);
         }
-        if (item.kind === "proc") {
-            const inner = this.res.scopeOf.get(item);
-            if (!inner) throw new Error("internal: proc scope missing");
-            this.caller = item;
-            for (const bodyItem of item.body) {
-                if (bodyItem.kind === "decl") {
-                    this.resolveBase(bodyItem, inner);
-                    if (bodyItem.initial) {
-                        for (const e of bodyItem.initial) this.typeExpr(e, inner);
-                    }
-                    continue;
-                }
-                this.walkStmt(bodyItem as Stmt, inner, item);
-            }
-            this.caller = null;
-            return;
+    }
+
+    // The body of a DO.  What it declares is known only there.
+    private walkBlock(items: Item[], scope: Scope, owner: Proc | null): void {
+        if (items.some((it) => it.kind === "decl" || it.kind === "proc")) {
+            scope = new Scope(scope, "block");
+            this.hoist(items, scope, owner);
         }
-        this.walkStmt(item, scope, null);
+        this.walkItems(items, scope, owner);
     }
 
     private walkStmt(s: Stmt, scope: Scope, enclosingProc: Proc | null): void {
@@ -374,11 +393,7 @@ class Analyzer {
             case "do":
             case "while":
                 if (s.kind === "while") this.typeExpr(s.cond, scope);
-                for (const it of s.body) {
-                    if (it.kind === "decl") continue;
-                    if (it.kind === "proc") throw new SemaError("nested procedures not supported in v0", it.pos);
-                    this.walkStmt(it, scope, enclosingProc);
-                }
+                this.walkBlock(s.body, scope, enclosingProc);
                 return;
             case "iter": {
                 const sym = scope.lookup(s.var);
@@ -393,11 +408,8 @@ class Analyzer {
                 this.typeExpr(s.from, scope);
                 this.typeExpr(s.to, scope);
                 if (s.step) this.typeExpr(s.step, scope);
-                for (const it of s.body) {
-                    if (it.kind === "decl") continue;
-                    if (it.kind === "proc") throw new SemaError("nested procedures not supported in v0", it.pos);
-                    this.walkStmt(it, scope, enclosingProc);
-                }
+                this.res.symOf.set(s, sym);
+                this.walkBlock(s.body, scope, enclosingProc);
                 return;
             }
             case "case":
@@ -421,6 +433,7 @@ class Analyzer {
                         s.pos,
                     );
                 }
+                this.res.symOf.set(s, sym);
                 this.recordCall(sym.proc, s.pos);
                 for (const a of s.args) this.typeExpr(a, scope);
                 return;
@@ -440,7 +453,10 @@ class Analyzer {
                 }
                 return;
             case "goto": {
-                if (s.address !== undefined) {
+                const sym = s.address === undefined ? scope.lookup(s.label) : undefined;
+                const pointer = (sym?.kind === "var" || sym?.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+                if (s.address !== undefined || pointer) {
+                    if (sym) this.res.symOf.set(s, sym);
                     if (enclosingProc?.interrupt !== undefined) {
                         throw new SemaError(`an INTERRUPT procedure cannot jump to an address; it would never return`, s.pos);
                     }
@@ -452,13 +468,23 @@ class Analyzer {
                     if (enclosingProc) this.res.leaves.add(enclosingProc);
                     return;
                 }
-                const sym = scope.lookup(s.label);
                 if (!sym || sym.kind !== "label") {
                     throw new SemaError(`undefined label '${s.label}'`, s.pos);
                 }
+                // The main program can do without what is left on the stack, but
+                // an outer procedure still has to find its return address.
+                if (![...this.ownScopes(scope), this.res.global].some((x) => x.lookupLocal(s.label) === sym)) {
+                    throw new SemaError(`GO TO '${s.label}' would leave '${enclosingProc?.name}' for the procedure around it`, s.pos);
+                }
+                this.res.symOf.set(s, sym);
                 return;
             }
         }
+    }
+
+    // The scopes from here out to the one of the procedure or main program.
+    private ownScopes(scope: Scope): Scope[] {
+        return scope.kind === "block" && scope.parent ? [scope, ...this.ownScopes(scope.parent)] : [scope];
     }
 
     private checkAssign(s: AssignStmt, scope: Scope): void {
@@ -526,9 +552,14 @@ class Analyzer {
 
     // DEC(sum), INPUT(port), LENGTH(array), LAST(array) and SIZE(variable).
     private predeclaredFunction(e: Extract<Expr, { kind: "call" }>, scope: Scope): ResolvedType | null {
-        if (!["DEC", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
+        if (!["DEC", "DOUBLE", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
         this.checkArgCount(e, 1);
         const arg = e.args[0]!;
+        if (e.name === "DOUBLE") {
+            this.typeExpr(arg, scope);
+            this.res.predeclared.set(e, "DOUBLE");
+            return { kind: "address" };
+        }
         if (e.name === "DEC" || e.name === "INPUT") {
             this.typeExpr(arg, scope);
             this.res.predeclared.set(e, e.name);
@@ -550,6 +581,7 @@ class Analyzer {
         const sym = scope.lookup(e.name);
         if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
         if (sym.kind !== "var" && sym.kind !== "param") throw new SemaError(`'${e.name}' is not a variable`, e.pos);
+        if (sym.decl === this.res.memory) throw new SemaError(`the size of MEMORY is not known`, e.pos);
         const whole = extentOf(sym.decl.type);
         if (e.kind === "ref") return whole;
         if (e.kind === "member") {

@@ -168,3 +168,20 @@ test("errors around := and strings", () => {
     expect(() => program("X = 'Я';")).toThrow(/has no 8-bit character code/);
     expect(() => program("DECLARE (A, B) BYTE INITIAL (1, 2, 3);")).toThrow(/too many INITIAL values: 3 for 2/);
 });
+
+test("DATA, (*) and AT with an address", () => {
+    const [a, b, c, d] = p("DECLARE A DATA ('AB', 1), B (*) ADDRESS INITIAL (1, 2), (C, D) ADDRESS AT (.A);").items as Decl[];
+    expect(a).toMatchObject({ data: true, type: { kind: "array", element: "byte", size: 3 } });
+    expect(b!.data).toBeUndefined();
+    expect(b!.type).toEqual({ kind: "array", element: "address", size: 2 });
+    expect(c!.at).toMatchObject({ kind: "addrOf", name: "A" });
+    expect(d!.at).toMatchObject({ kind: "bin", op: "+", rhs: { value: 2 } });
+    expect(() => p("DECLARE A (*) BYTE;")).toThrow(ParseError);
+    expect(() => p("DECLARE A BYTE AT (5) DATA (1);")).toThrow(/DATA cannot combine with AT/);
+});
+
+test("END may repeat the name of its DO", () => {
+    expect(p("L: DO; END L;").items).toEqual([]);
+    expect(p("X = 1; L: DO WHILE X; END L;").items).toHaveLength(3);
+    expect(() => p("DO; END L;")).toThrow(/END L does not match a DO without a label/);
+});

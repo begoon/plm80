@@ -83,7 +83,7 @@ The user supplies this shim; the compiler wires the call for them.
 
 ## `GO TO` an address
 
-`GO TO 5;` inside a procedure jumps to address 5. Before that it loads the procedure's parameters, with their current values, from their slots into the registers where Intel's compiler passes them: the first in `C` or `BC`, the second in `E` or `DE`. This makes the usual CP/M wrapper work. A procedure with more than two parameters can only `GO TO 0`, and an `INTERRUPT` procedure cannot jump to an address at all, because it would not return.
+`GO TO 5;` inside a procedure jumps to address 5. Before that it loads the procedure's parameters, with their current values, from their slots into the registers where Intel's compiler passes them: the first in `C` or `BC`, the second in `E` or `DE`. This makes the usual CP/M wrapper work. A procedure with more than two parameters can only `GO TO 0`, and an `INTERRUPT` procedure cannot jump to an address at all, because it would not return. `GO TO F;`, where `F` is an `ADDRESS` variable, does the same for the address in it.
 
 ## `REENTRANT` procedures
 
@@ -92,7 +92,7 @@ A `REENTRANT` procedure keeps its parameters and variables in the same static sl
 - Every procedure in a recursive cycle has to be `REENTRANT`.
 - Each saved word costs 53 clock cycles and 8 bytes of code; variables of more than 16 bytes in all are saved by a loop, at about 170 cycles a word. Keep large arrays out of recursive procedures.
 - `RETURN P(...)` inside `P` itself is compiled as a jump. It saves nothing and uses no stack.
-- Local variables have no defined value on entry, and cannot have `INITIAL`.
+- Local variables, including those of its `DO` blocks, have no defined value on entry, and cannot have `INITIAL`. `DATA` is allowed: it is not saved.
 - All activations keep a variable at the same address. A pointer to a local variable is therefore only good until the procedure runs again. The compiler rejects passing `.X` directly in such a call, but cannot follow a pointer that was stored first.
 - The stack is not checked. Each level takes two bytes for the return address plus the saved variables.
 

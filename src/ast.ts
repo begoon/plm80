@@ -22,7 +22,8 @@ export type Decl = {
     name: string;
     type: PlmType;
     initial?: Expr[];
-    at?: number;
+    data?: boolean;     // DATA: the initial values are constants
+    at?: Expr;
     based?: string;     // name of the pointer variable
     pos: Pos;
 };
@@ -74,7 +75,8 @@ export type IterStmt = {
 export type CaseStmt = { kind: "case"; selector: Expr; cases: Stmt[]; pos: Pos };
 export type CallStmt = { kind: "call"; name: string; args: Expr[]; pos: Pos };
 export type ReturnStmt = { kind: "return"; value?: Expr; pos: Pos };
-// GO TO a label, or an absolute address, which leaves the program.
+// GO TO a label, or an absolute address, which leaves the program.  The name
+// may also be that of a variable holding such an address.
 export type GotoStmt = { kind: "goto"; label: string; address?: number; pos: Pos };
 export type LabelStmt = { kind: "label"; name: string; pos: Pos };
 export type CpuStmt = { kind: "cpu"; op: "enable" | "disable" | "halt"; pos: Pos };
@@ -126,8 +128,18 @@ export type UnOp = "NOT" | "-" | "+";
 export type Node = { kind: string };
 
 // Every tree node under `x`, itself included.
-export function* nodes(x: unknown): Generator<Node> {
+export function* nodes(x: unknown, enterProcs = true): Generator<Node> {
     if (typeof x !== "object" || x === null) return;
+    if (!enterProcs && (x as Item).kind === "proc") return;
     if (!Array.isArray(x) && typeof (x as Stmt).kind === "string") yield x as Node;
-    for (const [key, value] of Object.entries(x)) if (key !== "pos") yield* nodes(value);
+    for (const [key, value] of Object.entries(x)) if (key !== "pos") yield* nodes(value, enterProcs);
+}
+
+// The same without the procedures declared inside, whose code runs only when called.
+export function ownNodes(x: unknown): Generator<Node> { return nodes(x, false); }
+
+// Does a call of its procedure give this variable a new life?  Not if it is
+// constant, or somewhere else in memory.
+export function isFrameVar(d: Decl): boolean {
+    return d.at === undefined && d.based === undefined && !d.data;
 }

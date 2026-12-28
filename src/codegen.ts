@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import {
-    nodes, type AssignStmt, type BinOp, type CallStmt, type CaseStmt, type Decl, type Expr, type IfStmt, type Item,
+    isFrameVar, nodes, type AssignStmt, type BinOp, type CallStmt, type CaseStmt, type Decl, type Expr, type GotoStmt, type IfStmt, type Item,
     type IterStmt, type LValue, type ParamReg, type PlmType, type Proc, type Program, type Stmt, type WhileStmt,
 } from "./ast.ts";
 import { cost, format, op, parseAsm, type Line } from "./asm.ts";
@@ -31,7 +31,8 @@ class Codegen {
     private out: Line[] = [];
     private labelCounter = 0;
     private procs: Proc[] = [];
-    private topDecls: Decl[] = [];
+    private readonly absolute = new Map<Decl, number>();    // addresses of AT variables
+    private readonly overlaid = new Set<string>();          // labels other variables are placed AT
     private currentProc: Proc | null = null;
     private usedRuntime = new Set<string>();
     private readonly labels: Labels;
@@ -49,9 +50,12 @@ class Codegen {
         private readonly res: Resolution,
         private readonly opts: CodegenOptions,
     ) {
-        this.labels = new Labels(program, res);
+        this.labels = new Labels(res);
         this.usage = new Usage(program, res);
-        this.shared = new Set([...this.absoluteDecls(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
+        for (const d of this.allDecls()) this.placeAt(d);
+        this.shared = new Set([...this.absolute.keys(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
+        // An interrupt may change a variable by its other name.
+        if (this.interrupts().length > 0) for (const base of this.overlaid) this.shared.add(base);
     }
 
     run(): string {
@@ -62,10 +66,9 @@ class Codegen {
         this.label("start");
         if (this.opts.stack !== undefined) this.ins("lxi", "sp", hex16(this.opts.stack));
 
+        this.procs = this.res.procs.filter((p) => this.isUsed(p));
         for (const item of this.program.items) {
-            if (item.kind === "decl") this.topDecls.push(item);
-            else if (item.kind === "proc") { if (this.isUsed(item)) this.procs.push(item); }
-            else this.emitStmt(item);
+            if (item.kind !== "decl" && item.kind !== "proc") this.emitStmt(item);
         }
         // The program is over: no interrupt may resume it.
         if (this.interrupts().length > 0) this.ins("di");
@@ -98,8 +101,8 @@ class Codegen {
     }
 
     private interrupts(): (Proc & { interrupt: number })[] {
-        return this.program.items
-            .filter((it): it is Proc & { interrupt: number } => it.kind === "proc" && it.interrupt !== undefined)
+        return this.res.procs
+            .filter((p): p is Proc & { interrupt: number } => p.interrupt !== undefined)
             .sort((a, b) => a.interrupt - b.interrupt);
     }
 
@@ -136,21 +139,34 @@ class Codegen {
         if (proc.at !== undefined || proc.interrupt !== undefined || this.res.addressTaken.has(proc)) return true;
         if (!this.program.items.some((it) => it.kind !== "decl" && it.kind !== "proc")) return true;
         const roots = [...this.res.calls.get(null)?.keys() ?? [], ...this.res.addressTaken, ...this.interrupts()];
-        return roots.some((r) => canReach(this.res, r, proc));
+        if (roots.some((r) => canReach(this.res, r, proc))) return true;
+        // Its variables may be used by a procedure inside it, such as a handler.
+        for (const n of nodes(proc.body)) if (n.kind === "proc" && this.isUsed(n as Proc)) return true;
+        return false;
     }
 
-    private absoluteDecls(): Decl[] {
-        return this.program.items.flatMap((it) => it.kind === "proc" ? it.body : [it])
-            .filter((it): it is Decl => it.kind === "decl" && it.at !== undefined);
+    private allDecls(): Decl[] { return [...this.res.declsOf.values()].flat(); }
+
+    // AT a number gives the variable a label of its own; AT part of another
+    // variable makes it a second name for that part.
+    private placeAt(d: Decl, waiting: Decl[] = []): void {
+        if (!d.at || this.absolute.has(d) || this.overlaid.has(this.labels.ofDecl(d).split(/[+-]/)[0]!)) return;
+        if (waiting.includes(d)) throw new CodegenError(`the address of '${d.name}' depends on itself`, d.pos);
+        for (const e of nodes(d.at)) {
+            const sym = this.res.symOf.get(e as Expr);
+            if (sym?.kind === "var") this.placeAt(sym.decl, [...waiting, d]);
+        }
+        const n = this.fold(d.at, "word"), text = this.constText(d.at, "word");
+        if (n !== null) this.absolute.set(d, n);
+        else if (text !== null) {
+            this.labels.alias(d, text);
+            this.overlaid.add(text.split(/[+-]/)[0]!);
+        } else throw new CodegenError(`the address of '${d.name}' must be a constant`, d.pos);
     }
 
     private emitAbsoluteEqus(): void {
-        const equs = this.absoluteDecls().map((d) => ({ label: this.labels.ofDecl(d), addr: d.at! }));
-        for (const item of this.program.items) {
-            if (item.kind === "proc" && item.at !== undefined) {
-                equs.push({ label: this.labels.ofProc(item), addr: item.at });
-            }
-        }
+        const equs = [...this.absolute].map(([d, addr]) => ({ label: this.labels.ofDecl(d), addr }));
+        for (const proc of this.res.procs) if (proc.at !== undefined) equs.push({ label: this.labels.ofProc(proc), addr: proc.at });
         if (equs.length === 0) return;
         for (const e of equs) this.text(`${e.label} equ ${hex16(e.addr)}`);
         this.blank();
@@ -243,13 +259,13 @@ class Codegen {
         };
 
         for (const [e, label] of this.lists) if (e.kind === "list") this.emitList(label, e.values);
-        for (const d of this.topDecls) emitDecl(d);
-        for (const proc of this.procs) {
-            if (proc.regs) continue;
-            for (const item of proc.body) {
-                if (item.kind !== "decl") continue;
-                emitDecl(item);
-            }
+        // The variables of a procedure stay together, see frameOf.
+        const groups = [this.res.declsOf.get(null)!, ...this.procs.filter((p) => !p.regs).map((p) => this.res.declsOf.get(p)!)];
+        for (const d of groups.flat()) if (d.data) emitDecl(d);
+        for (const d of groups.flat()) if (!d.data) emitDecl(d);
+        const { memory } = this.res;
+        for (const sym of this.res.symOf.values()) {
+            if (sym.kind === "var" && sym.decl === memory) { this.label(this.labels.ofDecl(memory)); return; }
         }
     }
 
@@ -293,15 +309,17 @@ class Codegen {
 
     private constByte(e: Expr, where: Pos): string {
         if (e.kind === "str" && e.value.length > 0 && e.value.length <= 1) e = charsToNumber(e);
-        if (e.kind !== "num") throw new CodegenError("INITIAL must be a numeric literal in v0", where);
-        if (e.value < 0 || e.value > 0xff) throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
-        return hex8(e.value);
+        this.checkLiteral(e, "byte");
+        return this.initialValue(e, "byte", where);
     }
     private constWord(e: Expr, where: Pos): string {
         if (e.kind === "str" && e.value.length > 0 && e.value.length <= 2) e = charsToNumber(e);
-        if (e.kind !== "num") throw new CodegenError("INITIAL must be a numeric literal in v0", where);
-        if (e.value < 0 || e.value > 0xffff) throw new CodegenError(`word literal out of range: ${e.value}`, e.pos);
-        return hex16(e.value);
+        return this.initialValue(e, "word", where);
+    }
+    private initialValue(e: Expr, width: Width, where: Pos): string {
+        const text = this.constText(e, width);
+        if (text === null) throw new CodegenError("INITIAL and DATA values must be constants", where);
+        return text;
     }
 
     // -------- statements --------
@@ -309,7 +327,7 @@ class Codegen {
     private emitStmt(s: Stmt): void {
         switch (s.kind) {
             case "null": return;
-            case "label": this.label(this.userLabel(s.name, s.pos)); return;
+            case "label": this.label(this.labels.ofSym(this.labelHere(s.name))); return;
             case "assign": this.emitAssign(s); return;
             case "if": this.emitIf(s); return;
             case "do": this.emitBody(s.body); return;
@@ -318,7 +336,7 @@ class Codegen {
             case "case": this.emitCase(s); return;
             case "call":
                 if (this.res.predeclared.has(s)) this.emitPredeclared(s);
-                else this.emitCall(s.name, s.args, s.pos);
+                else this.emitCall(this.res.symOf.get(s), s.args, s.pos);
                 return;
             case "return":
                 this.spill();
@@ -335,12 +353,23 @@ class Codegen {
                 return;
             case "goto":
                 this.spill();       // loops with a register variable contain no labels
-                if (s.address !== undefined) {
-                    this.passParams();
-                    this.ins("jmp", hex16(s.address));
+                if (this.leaves(s)) {
+                    if (s.address !== undefined) {
+                        this.passParams();
+                        this.ins("jmp", hex16(s.address));
+                    } else {
+                        // Passing the parameters takes all registers, one of
+                        // which may hold the address.
+                        const target: Expr = { kind: "ref", name: s.label, pos: s.pos };
+                        this.res.symOf.set(target, this.res.symOf.get(s)!);
+                        this.evalExpr(target, "word");
+                        this.ins("push", "h");
+                        this.passParams();
+                        this.ins("ret");
+                    }
                     return;
                 }
-                this.ins("jmp", this.userLabel(s.label, s.pos));
+                this.ins("jmp", this.userLabel(s));
                 return;
         }
     }
@@ -550,8 +579,8 @@ class Codegen {
     }
 
     private emitIf(s: IfStmt): void {
-        if (!s.else && s.then.kind === "goto" && s.then.address === undefined && !(this.reg?.dirty && this.reg.needed)) {
-            this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
+        if (!s.else && s.then.kind === "goto" && !this.leaves(s.then) && !(this.reg?.dirty && this.reg.needed)) {
+            this.condJump(s.cond, this.userLabel(s.then), true);
             return;
         }
         const elseLabel = s.else ? this.fresh("else") : "";
@@ -570,7 +599,7 @@ class Codegen {
     private emitWhile(s: WhileStmt): void {
         const always = this.fold(s.cond, "byte");
         if (always !== null && (always & 1) === 0) return;
-        const usage = this.usage.loop([s.cond, s.body], this.currentScope());
+        const usage = this.usage.loop([s.cond, s.body]);
         this.emitLoop({ stmt: s, usage, counter: null, emit: () => {
             const body = this.fresh("loop");
             const test = this.fresh("while");
@@ -684,8 +713,7 @@ class Codegen {
     }
 
     private emitIter(s: IterStmt): void {
-        const scope = this.currentScope();
-        const sym = scope.lookup(s.var);
+        const sym = this.res.symOf.get(s);
         if (!sym || (sym.kind !== "var" && sym.kind !== "param")) {
             throw new CodegenError(`loop variable '${s.var}' not assignable`, s.pos);
         }
@@ -704,7 +732,7 @@ class Codegen {
 
         // A counter that wraps around ends the loop.  It cannot wrap if it is
         // at most `to` when stepped, that is, if nothing else changes it.
-        const usage = this.usage.loop([s.to, s.step, s.body], scope);
+        const usage = this.usage.loop([s.to, s.step, s.body]);
         const steady = this.usage.isPrivate(decl) && !usage.written.has(decl) && !usage.outside.has(decl);
         const wraps = !(steady && to !== null && step !== null && to + step <= max);
         usage.touched.add(decl);
@@ -834,11 +862,8 @@ class Codegen {
 
     // -------- calls --------
 
-    private emitCall(name: string, args: Expr[], pos: Pos): void {
-        const sym = this.res.global.lookup(name) ?? this.currentScope()?.lookup(name);
-        if (!sym || sym.kind !== "proc") {
-            throw new CodegenError(`not a procedure: '${name}'`, pos);
-        }
+    private emitCall(sym: Sym | undefined, args: Expr[], pos: Pos): void {
+        if (sym?.kind !== "proc") throw new CodegenError(`not a procedure`, pos);
         const proc = sym.proc;
         const widths = sym.sig.params.map((p): Width => p === "byte" ? "byte" : "word");
         const frame = reenters(this.res, this.currentProc, proc) ? this.frameOf(proc) : null;
@@ -857,7 +882,7 @@ class Codegen {
 
     // The memory of a procedure's own variables, which emitData lays out in one piece.
     private frameOf(proc: Proc): Frame | null {
-        const own = proc.body.filter((it): it is Decl => it.kind === "decl" && it.at === undefined && it.based === undefined);
+        const own = this.res.declsOf.get(proc)!.filter(isFrameVar);
         if (own.length === 0) return null;
         return { label: this.labels.ofDecl(own[0]!), size: own.reduce((n, d) => n + sizeOf(d.type), 0) };
     }
@@ -1048,15 +1073,17 @@ class Codegen {
         else if (reg !== "HL") throw new CodegenError(`internal: bad word reg '${reg}'`, pos);
     }
 
-    private userLabel(name: string, pos: Pos): string {
-        const sym = this.currentScope().lookup(name);
-        if (!sym || sym.kind !== "label") throw new CodegenError(`undefined label '${name}'`, pos);
-        return this.labels.ofSym(sym);
+    // Does it jump to an address instead of a label?
+    private leaves(s: GotoStmt): boolean {
+        return s.address !== undefined || this.res.symOf.get(s)!.kind !== "label";
     }
 
-    private currentScope() {
-        if (!this.currentProc) return this.res.global;
-        return this.res.scopeOf.get(this.currentProc) ?? this.res.global;
+    private userLabel(s: GotoStmt): string { return this.labels.ofSym(this.res.symOf.get(s)!); }
+
+    // Labels belong to the procedure, or the main program, they are in.
+    private labelHere(name: string): Sym {
+        const scope = this.currentProc ? this.res.scopeOf.get(this.currentProc)! : this.res.global;
+        return scope.lookupLocal(name)!;
     }
 
     private procReturnType(): Width {
@@ -1081,8 +1108,9 @@ class Codegen {
         switch (e.kind) {
             case "num": return cut(e.value);
             case "call": {
-                const v = this.res.constOf.get(e);
-                return v === undefined ? null : cut(v);
+                const v = this.res.constOf.get(e) ??
+                    (this.res.predeclared.get(e) === "DOUBLE" ? this.fold(e.args[0]!, this.widthOf(e.args[0]!)) : null);
+                return v === null ? null : cut(v);
             }
             case "un": {
                 const v = this.fold(e.arg, this.widthOf(e.arg) === "word" ? "word" : want);
@@ -1142,6 +1170,19 @@ class Codegen {
             let label = this.lists.get(e);
             if (!label) this.lists.set(e, label = `L0_const${this.lists.size + 1}`);
             return want === "byte" ? `low(${label})` : label;
+        }
+        // .X + 5
+        if (e.kind === "bin" && (e.op === "+" || e.op === "-")) {
+            const swap = e.op === "+" && this.fold(e.lhs, "word") !== null;
+            const [address, distance] = swap ? [e.rhs, e.lhs] : [e.lhs, e.rhs];
+            const n = this.fold(distance, "word"), label = n === null || address.kind === "num" ? null : this.constText(address, "word");
+            if (n === null || label === null) return null;
+            const text = offset(label, e.op === "-" ? -n : n);
+            return want === "byte" ? `low(${text})` : text;
+        }
+        if (e.kind === "builtin" && (e.name === "LOW" || e.name === "HIGH") && e.args[0]!.kind !== "num") {
+            const label = this.constText(e.args[0]!, "word");
+            return label === null ? null : `${e.name.toLowerCase()}(${label})`;
         }
         if (e.kind !== "addrOf") return null;
         const sym = this.res.symOf.get(e);
@@ -1359,6 +1400,13 @@ class Codegen {
             case "ref":
             case "call": {
                 const predeclared = this.res.predeclared.get(e);
+                if (e.kind === "call" && predeclared === "DOUBLE") {
+                    // The argument keeps its own size, so a sum of bytes wraps.
+                    const width = this.widthOf(e.args[0]!);
+                    this.evalExpr(e.args[0]!, width);
+                    this.convert(width, want);
+                    return;
+                }
                 if (e.kind === "call" && predeclared) {
                     if (predeclared === "DEC") this.emitDecimal(e.args[0]!);
                     else this.ins("in", this.portNumber(e.name, e.args[0]!));
@@ -1367,7 +1415,7 @@ class Codegen {
                 }
                 const sym = this.res.symOf.get(e);
                 if (sym?.kind !== "proc") throw new CodegenError(`'${e.name}' has no value`, e.pos);
-                this.emitCall(e.name, e.kind === "call" ? e.args : [], e.pos);
+                this.emitCall(sym, e.kind === "call" ? e.args : [], e.pos);
                 this.convert(sym.sig.return === "byte" ? "byte" : "word", want);
                 return;
             }
@@ -1391,7 +1439,8 @@ class Codegen {
                 return;
             }
             case "embed": {
-                const width = this.widthOf(e) === "word" ? "word" : want;
+                // A byte assigned to a byte stays one, whatever is done with it.
+                const width = this.widthOf(e);
                 this.checkLiteral(e.value, this.targetWidth(e.target));
                 this.assignTo([e.target], e.value, width, true);
                 this.convert(width, want);
@@ -1424,7 +1473,7 @@ class Codegen {
             } else this.ins("lxi", "h", offset(label, fixed));
             return;
         }
-        const base = at.decl.at;
+        const base = this.absolute.get(at.decl);
         const distance = base === undefined || pointer ? null : (base + fixed) & 0xffff;
         const near = distance !== null && distance <= 3;
         if (terms.length === 1 && terms[0]!.unit === 1 && this.pairOf(terms[0]!.index) && !near) {

@@ -50,17 +50,28 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 6. Original Intel and CP/M sources
 
-Measured on 184 Rosetta Code programs; 108 compile, and all that finish and
-have a published output print it, apart from three that depend on addresses, on
-a disk, or on memory past the end of an array.
+Measured on 184 Rosetta Code programs; 173 compile. Of the 151 with a published
+output to compare, 126 print it, 14 print it as far as they got within the cycle
+limit, and 11 differ:
+
+- `discordian-date`, `number-names`, `roman-numerals-decode`: want a command
+  line; right for the one argument tried with each
+- `check-that-file-exists`, `fasta-format`: want files on a disk
+- `sieve-of-eratosthenes`: the published output is shortened
+- `address-of-a-variable`, `sum-of-divisors`, `special-pythagorean-triplet`:
+  depend on where variables are (the last writes past `A`, `B` and `C`, and is
+  right when it uses `LA`, `LB` and `LC`)
+- `cycle-detection`: takes the address of a `DATA` byte for that of the procedure
+  after it; we keep `DATA` elsewhere
+- `inventory-sequence`: still printing its progress at the cycle limit
 
 - [x] `DECLARE A ..., B ...;`, characters as numbers, `100H:`, `EOF`, `GO TO 5`
 - [x] `:=` inside expressions, `.('text', 0)` and `.'text'`
 - [x] `IF` and `DO WHILE` test the lowest bit
-- [ ] `DATA`, `(*)` sizes, `AT (.X)`, addresses in `INITIAL`, `MEMORY`, `DOUBLE`, `LABEL`
-- [ ] `DECLARE` inside `DO`, modules (`NAME: DO; ... END;`), nested procedures
+- [x] `DATA`, `(*)` sizes, `AT (.X)`, addresses in `INITIAL`, `MEMORY`, `DOUBLE`, `LABEL`
+- [x] `DECLARE` inside `DO`, modules (`NAME: DO; ... END;`), nested procedures
 - [ ] `$` control lines, `$INCLUDE`, `PUBLIC` / `EXTERNAL`
-- [ ] `STACKPTR`, `PLUS` / `MINUS`, CPU flags; `WORD` is not a reserved word there
+- [ ] `STACKPTR`, `PLUS` / `MINUS`, CPU flags
 
 ## 7. Later
 
@@ -70,4 +81,5 @@ a disk, or on memory past the end of an array.
 ## Open question
 
 - Byte `+` / `-` widen when assigned to a word (`W = B1 + B2`); Intel PL/M-80
-  wraps at 8 bits. No program tried so far depends on it.
+  wraps at 8 bits. No program tried so far depends on it. (One depended on
+  `X := X + 1` wrapping inside a larger expression, which it now does.)

@@ -813,3 +813,97 @@ describe("Intel syntax", () => {
         expect(r.word(R)).toBe(943);
     });
 });
+
+describe("blocks", () => {
+    const pair = (src: string, vars = VARS): number[] => { const r = runPlm(vars + src); return [r.word(R), r.word(R + 2) & 0xff]; };
+
+    test("each has its own variables", () => {
+        expect(pair(`DO; DECLARE A BYTE INITIAL (3); R = A; END; DO; DECLARE A BYTE INITIAL (5); Q = A; END;`)).toEqual([3, 5]);
+        expect(pair(`X = 1; DO; DECLARE X ADDRESS; X = 700; R = X; END; Q = X;`)).toEqual([700, 1]);
+    });
+    test("nested procedures see what is around them and hide the rest", () => {
+        expect(pair(`
+            P: PROCEDURE ADDRESS; RETURN 1; END P;
+            O: PROCEDURE (N) ADDRESS;
+                DECLARE (N, T) ADDRESS;
+                P: PROCEDURE (K); DECLARE K BYTE; T = T + N + K; END P;
+                T = 0; CALL P(1); CALL P(2); RETURN T;
+            END O;
+            R = O(100); Q = P;`)).toEqual([203, 1]);
+    });
+    test("a loop shares its counter with a nested procedure", () => {
+        expect(word(`R = 0; DO X = 1 TO 4; DO; ADD: PROCEDURE; R = R + X; END ADD; CALL ADD; CALL ADD; END; END;`)).toBe(20);
+    });
+    test("block variables belong to the frame of a REENTRANT procedure", () => {
+        expect(word(`F: PROCEDURE (N) ADDRESS REENTRANT; DECLARE N ADDRESS;
+            IF N = 0 THEN RETURN 0;
+            DO; DECLARE K ADDRESS; K = N; V = F(N - 1); RETURN V + K; END;
+            END F; R = F(5);`)).toBe(15);
+    });
+    test("DATA stays out of the frame of a REENTRANT procedure", () => {
+        expect(word(`F: PROCEDURE (N) ADDRESS REENTRANT; DECLARE D (300) BYTE DATA (1, 2, 3, 4), N BYTE, K ADDRESS;
+            IF N = 0 THEN RETURN 0;
+            K = D(N); V = F(N - 1); RETURN V + K; END F; R = F(3);`)).toBe(9);
+    });
+    test("a handler inside a procedure nothing calls keeps its variables", () => {
+        expect(word(`P: PROCEDURE; DECLARE T BYTE; H: PROCEDURE INTERRUPT 7; T = T + 1; END H; T = 1; END P; R = 7;`)).toBe(7);
+    });
+    test("a module is a block, unless something jumps to its name", () => {
+        expect(pair(`DECLARE A BYTE; P: PROCEDURE; A = 3; END P; CALL P; R = A; Q = 1; END M; EOF`, "M: DO;" + VARS)).toEqual([3, 1]);
+        expect(pair(`Q = 0; END M;`.replace("Q = 0;", "V = V + 1; R = V; Q = 2; IF V < 3 THEN GO TO M;"), "M: DO;" + VARS)).toEqual([3, 2]);
+        expect(() => word(`L: DO; R = 1; END N;`)).toThrow(/END N does not match L: DO/);
+    });
+});
+
+describe("placing variables and constants", () => {
+    test("AT part of another variable", () => {
+        expect(word(`DECLARE (A, B) BYTE AT (.V); A = 1; B = 2; R = V;`)).toBe(0x201);
+        expect(word(`DECLARE A BYTE AT (.T(1) + 1); DECLARE T(4) BYTE; A = 5; R = T(2);`)).toBe(5);
+        expect(word(`DECLARE S STRUCTURE (A BYTE, B(3) BYTE), A BYTE AT (.S.B(1)); A = 4; R = S.B(1);`)).toBe(4);
+        expect(byte(`DECLARE A BYTE AT (.R + 2); A = 9;`)).toBe(9);
+    });
+    test("a value written under one name is read under the other", () => {
+        expect(word(`DECLARE A BYTE AT (.X); X = 1; A = X + 1; R = X; DO X = 1 TO 3; R = R + A; END;`)).toBe(8);
+    });
+    test("AT needs a constant address", () => {
+        expect(() => word(`DECLARE A BYTE AT (.B), B BYTE AT (.A); A = 1;`)).toThrow(/address of 'A' depends on itself/);
+        expect(() => word(`DECLARE A BYTE AT (V); A = 1;`)).toThrow(/address of 'A' must be a constant/);
+    });
+    test("DATA and (*) count their values", () => {
+        expect(word(`DECLARE T DATA ('ABC', 1, 2), A (*) ADDRESS INITIAL (.T, .T + 1, 'AB'), C BASED V BYTE;
+            V = A(1); R = C * 256 + LENGTH(T) * 16 + LENGTH(A);`)).toBe(0x4253);
+        expect(word(`DECLARE A (2) BYTE DATA (LOW(.V), HIGH(.V)); R = A(0) + SHL(DOUBLE(A(1)), 8) - .V;`)).toBe(0);
+        expect(() => word(`DECLARE A (*) BYTE; R = 1;`)).toThrow(/\(\*\) needs INITIAL or DATA/);
+    });
+    test("MEMORY starts after the last variable", () => {
+        expect(word(`DECLARE A (9) BYTE; MEMORY(3) = 9; R = MEMORY(3) + (.MEMORY > .A(8)) - 255;`)).toBe(9);
+        expect(word(`DECLARE MEMORY BYTE; MEMORY = 4; R = MEMORY;`)).toBe(4);
+    });
+});
+
+describe("sizes", () => {
+    test("DOUBLE widens a finished byte result", () => {
+        expect(word(`X, Y = 128; R = DOUBLE(X + Y);`)).toBe(0);
+        expect(word(`X, Y = 128; R = DOUBLE(X) + Y;`)).toBe(256);
+    });
+    test("a byte assigned inside an expression wraps", () => {
+        expect(word(`X = 255; R = 5 + (X := X + 1);`)).toBe(5);
+    });
+    test("WORD is a type and may be a name", () => {
+        expect(word(`DECLARE A WORD; A = 600; R = A;`)).toBe(600);
+        expect(word(`DECLARE WORD BYTE; WORD = 5; R = WORD + 1;`)).toBe(6);
+    });
+});
+
+test("DECLARE ... LABEL is accepted", () => {
+    expect(word(`DECLARE (L, M) LABEL; GO TO M; L: R = 7; HALT; M: GO TO L;`)).toBe(7);
+});
+
+test("GO TO an address in a variable, also one held in a register", () => {
+    // Machine code that stores DE, the second parameter.
+    const go = `DECLARE CODE (7) BYTE INITIAL (0EBH, 22H, 0, 0E0H, 0C9H);
+        P: PROCEDURE (A, B); DECLARE (A, B, F) ADDRESS; F = .CODE; `;
+    expect(word(`${go} GO TO F; END P; CALL P(1, 77);`)).toBe(77);
+    expect(word(`${go} DO V = .CODE TO .CODE; X = X + 1; GO TO V; END; END P; CALL P(1, 78);`)).toBe(78);
+    expect(word(`${go} DO F = .CODE TO .CODE; GO TO F; END; END P; CALL P(1, 79);`)).toBe(79);
+});

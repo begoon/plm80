@@ -74,7 +74,7 @@ function gen(rand: (n: number) => number, depth: number): Node {
             return {
                 text: `(BA(${i} AND 7) := ${text})`, width,
                 eval: (want) => {
-                    const to = BYTES[i] & 7, value = v.eval(width === 16 ? 16 : want);
+                    const to = BYTES[i] & 7, value = v.eval(width);
                     BA[to] = mask(value, 8);
                     return mask(value, want);
                 },
@@ -84,7 +84,7 @@ function gen(rand: (n: number) => number, depth: number): Node {
         return {
             text: `(${wide ? w : b} := ${text})`, width,
             eval: (want) => {
-                const value = v.eval(width === 16 ? 16 : want);
+                const value = v.eval(width);
                 if (wide) WORDS[w] = value; else BYTES[b] = mask(value, 8);
                 return mask(value, want);
             },
@@ -277,6 +277,28 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         const steps = Array.from({ length: 1 + rand(n) }, () => genStmt(rand, depth - 1, loops));
         return { text: `DO; ${steps.map((s) => s.text).join(" ")} END;`, run: () => steps.forEach((s) => s.run()) };
     };
+    if (depth > 0 && rand(10) === 0) {
+        // A variable of the block hides the outer one, which must come back.
+        const b = pick(["Y", "Z"] as const), v = rand(256), w = rand(65536), inner = block(3);
+        return {
+            text: `DO; DECLARE ${b} BYTE, V ADDRESS; ${b} = ${v}; V = ${w}; ${inner.text} X = X + ${b}; U = U + V; END;`,
+            run: () => {
+                const was = [BYTES[b], WORDS.V] as const;
+                BYTES[b] = v; WORDS.V = w;
+                inner.run();
+                BYTES.X = mask(BYTES.X + BYTES[b], 8); WORDS.U = mask(WORDS.U + WORDS.V, 16);
+                [BYTES[b], WORDS.V] = was;
+            },
+        };
+    }
+    if (depth > 0 && rand(12) === 0) {
+        // A procedure of the block, which sees everything around it.
+        const inner = block(3), between = genStmt(rand, 0, loops), name = `IN${labels++}`;
+        return {
+            text: `DO; ${name}: PROCEDURE; ${inner.text} END ${name}; CALL ${name}; ${between.text} CALL ${name}; END;`,
+            run: () => { inner.run(); between.run(); inner.run(); },
+        };
+    }
     if (rand(8) === 0) {
         const e = value(), i = pick(B_NAMES), m = pick(["B", "W", "N"] as const), ptr = pick(["ST", "PST"]);
         const j = pick([0, 1, 2]);
@@ -408,10 +430,14 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         embeds = rand(2) === 0;
         const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
         embeds = false;
-        const text = body.map((s) => s.text).join("\n");
-        const src = `
+        // Some variables get a second name, used at random in place of the first.
+        const aliased = rand(3) === 0, module = rand(4) === 0;
+        const text = body.map((s) => s.text).join("\n")
+            .replace(/(?<!\.)\b[XUW]\b/g, (name) => aliased && rand(2) === 0 ? `${name}2` : name);
+        const src = `${module ? "MAIN: DO;" : ""}
             DECLARE OUT ADDRESS(6) AT (0E000H); DECLARE BOUT BYTE(8) AT (0E010H); DECLARE WOUT ADDRESS(8) AT (0E020H);
             DECLARE (X, Y, Z, I, J, K0, K1, K2, N0, N1, N2, N3, N4, N5, N6, N7) BYTE; DECLARE (U, V, W, M0, M1, M2) ADDRESS;
+            ${aliased ? "DECLARE X2 BYTE AT (.X), U2 ADDRESS AT (.U), W2 ADDRESS AT (.W + 1 - 1);" : ""}
             DECLARE BA BYTE(8) INITIAL(${BA.join(", ")}); DECLARE WA ADDRESS(8) INITIAL(${WA.join(", ")});
             DECLARE ST(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) INITIAL(${ST_INIT()}); ${ST_DECL}
             DECLARE SOUT(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) AT (0E040H);
@@ -425,7 +451,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
             DO I = 0 TO 3;
                 SOUT(I).B = ST(I).B; SOUT(I).W = ST(I).W;
                 DO J = 0 TO 2; SOUT(I).N(J) = ST(I).N(J); END;
-            END;`;
+            END;${module ? " END MAIN;" : ""}`;
         divByZero = false;
         body.forEach((s) => s.run());
         if (divByZero) continue;
@@ -447,7 +473,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         };
         expect([where, attempt(src)]).toEqual([where, want]);
         if (interrupted) {
-            const under = attempt(HANDLER + src, { n: 7, gap: () => gap + rand(20) });
+            const under = attempt(module ? src.replace("MAIN: DO;", `MAIN: DO; ${HANDLER}`) : HANDLER + src, { n: 7, gap: () => gap + rand(20) });
             expect([`${where}\nwith interrupts`, under]).toEqual([`${where}\nwith interrupts`, want]);
         }
     }
@@ -495,6 +521,34 @@ test(`${CASES} random recursive programs match the reference interpreter`, () =>
     };
     const act = (width: Width, nested: boolean): Act => {
         const e = calc(1 + rand(2), true);
+        if (!nested && rand(5) === 0) {
+            // Variables of a block are part of the frame.
+            const inner = act(width, true), again = act(width, true);
+            return {
+                text: `DO; DECLARE L ADDRESS, M BYTE; L = D; M = 7; ${inner.text} ${again.text} A = A + L + M; END;`,
+                run: (f) => {
+                    const { L, M } = f;
+                    f.L = f.D; f.M = 7;
+                    for (const s of [inner, again]) { const v = s.run(f); if (v !== undefined) return v; }
+                    f.A = mask(f.A + f.L + f.M, 16);
+                    f.L = L; f.M = M;
+                    return undefined;
+                },
+            };
+        }
+        if (!nested && rand(5) === 0) {
+            // So are those of the procedure around, while a nested one calls it again.
+            const n = `IN${labels++}`, g = calc(1, true);
+            return {
+                text: `DO; ${n}: PROCEDURE (V) REENTRANT; DECLARE V ADDRESS; L = L + ${g.text}; A = A + V; END ${n}; CALL ${n}(0 + ${e.text}); END;`,
+                run: (f) => {
+                    const v = e.eval(f, 16), l = f.L;
+                    f.L = mask(l + g.eval(f, 16), 16);
+                    f.A = mask(f.A + v, 16);
+                    return undefined;
+                },
+            };
+        }
         switch (rand(nested ? 5 : 7)) {
             case 0: return { text: `L = ${e.text};`, run: (f) => { f.L = e.eval(f, 16); return undefined; } };
             case 1: return { text: `M = 0 + ${e.text};`, run: (f) => { f.M = e.eval(f, 8); return undefined; } };

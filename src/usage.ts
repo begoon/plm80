@@ -1,5 +1,5 @@
-import { nodes, type AssignStmt, type CallStmt, type Decl, type EmbedExpr, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
-import { canReach, type Resolution, type Scope, type Sym } from "./sema.ts";
+import { nodes, ownNodes, type AssignStmt, type CallStmt, type Decl, type EmbedExpr, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
+import { canReach, type Resolution, type Sym } from "./sema.ts";
 
 /*  Which variables a piece of the program reads and writes, including
     through the procedures it calls.  Codegen asks this before it keeps a
@@ -15,7 +15,7 @@ export type LoopUsage = {
 
 export class Usage {
     private readonly addressed = new Set<Decl>();
-    private readonly usedIn = new Map<Decl, Scope>();
+    private readonly usedIn = new Map<Decl, Proc | null>();
     private readonly outlives = new Set<Decl>();    // see isCounterOnly
     private readonly byProc = new Map<Proc, Set<Decl>>();
     // Assigned by := in the arguments of a call that saves BC before them.
@@ -29,11 +29,12 @@ export class Usage {
             const decl = this.declOf(res.symOf.get(node as LValue & Node));
             if (decl) this.addressed.add(decl);
         }
-        this.findPinned(program.items, res.global);
-        for (const [proc, scope] of res.scopeOf) this.findPinned(proc.body, scope);
-        this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
-        for (const [proc, scope] of res.scopeOf) this.findCounters(proc.body, scope);
-        for (const [proc, scope] of res.scopeOf) this.byProc.set(proc, this.direct(proc.body, scope).touched);
+        this.findPinned(program);
+        this.findCounters(program.items, null);
+        for (const proc of res.procs) {
+            this.findCounters(proc.body, proc);
+            this.byProc.set(proc, this.direct(proc.body).touched);
+        }
         this.findShared(program);
         // Parameters are read once more when they are passed on.
         for (const proc of res.leaves) {
@@ -42,14 +43,14 @@ export class Usage {
         // A variable outside a procedure that calls itself is seen by every
         // activation, so the end of a loop in one does not end its use.
         for (const [proc, decls] of this.byProc) {
-            if (proc.reentrant) for (const d of decls) if (!proc.body.includes(d)) this.outlives.add(d);
+            if (proc.reentrant) for (const d of decls) if (!res.declsOf.get(proc)!.includes(d)) this.outlives.add(d);
         }
     }
 
-    private findPinned(items: Item[], scope: Scope): void {
-        for (const node of nodes(items)) {
+    private findPinned(program: Program): void {
+        for (const node of nodes(program)) {
             if (node.kind !== "call") continue;
-            const call = node as CallStmt, callee = scope.lookup(call.name);
+            const call = node as CallStmt, callee = this.res.symOf.get(call);
             if (callee?.kind === "proc" && !callee.proc.regs && !callee.proc.reentrant) continue;
             for (const e of nodes(call.args)) {
                 if (e.kind !== "embed") continue;
@@ -65,7 +66,7 @@ export class Usage {
         const inside = new Set(this.res.inInterrupt);
         // An external routine may call back any procedure whose address is taken.
         for (const p of this.byProc.keys()) if ([...inside].some((q) => this.callsBack(q, p))) inside.add(p);
-        const main = this.direct(program.items.filter((it) => it.kind !== "proc"), this.res.global).touched;
+        const main = this.direct(program.items).touched;
         const outside = new Set([...main, ...used(this.res.outsideInterrupt)]);
         for (const d of used(inside)) if (outside.has(d)) this.shared.add(d);
     }
@@ -85,18 +86,20 @@ export class Usage {
         return this.isPrivate(d) && !this.outlives.has(d);
     }
 
-    private findCounters(items: Item[], scope: Scope): void {
+    private findCounters(items: Item[], owner: Proc | null): void {
+        const elsewhere = (d: Decl): boolean => this.usedIn.has(d) && this.usedIn.get(d) !== owner;
         const visit = (x: unknown, counters: Set<Decl>): void => {
             if (typeof x !== "object" || x === null) return;
-            for (const d of this.declsOf(this.res.symOf.get(x as LValue))) {
-                if (!counters.has(d) || (this.usedIn.get(d) ?? scope) !== scope) this.outlives.add(d);
-                this.usedIn.set(d, scope);
+            const s = x as Item;
+            if (s.kind === "proc") return;
+            if (s.kind !== "iter") for (const d of this.declsOf(this.res.symOf.get(x as LValue))) {
+                if (!counters.has(d) || elsewhere(d)) this.outlives.add(d);
+                this.usedIn.set(d, owner);
             }
-            const s = x as Stmt;
-            const counter = s.kind === "iter" ? this.declOf(scope.lookup(s.var)) : undefined;
+            const counter = s.kind === "iter" ? this.declOf(this.res.symOf.get(s)) : undefined;
             if (s.kind === "iter" && counter) {
-                if ((this.usedIn.get(counter) ?? scope) !== scope) this.outlives.add(counter);
-                this.usedIn.set(counter, scope);
+                if (elsewhere(counter)) this.outlives.add(counter);
+                this.usedIn.set(counter, owner);
                 visit(s.from, counters);
                 const inside = new Set(counters).add(counter);
                 for (const part of [s.to, s.step, s.body]) visit(part, inside);
@@ -108,15 +111,15 @@ export class Usage {
     }
 
     // `parts` are the pieces of the loop that run on every iteration.
-    loop(parts: unknown[], scope: Scope): LoopUsage {
-        const { touched, written, called } = this.direct(parts, scope);
+    loop(parts: unknown[]): LoopUsage {
+        const { touched, written, called } = this.direct(parts);
         const outside = new Set<Decl>();
         for (const [proc, decls] of this.byProc) {
             if ([...called].some((c) => canReach(this.res, c, proc) || this.callsBack(c, proc))) {
                 for (const d of decls) outside.add(d);
             }
         }
-        const kinds = new Set([...nodes(parts)].map((n) => n.kind));
+        const kinds = new Set([...ownNodes(parts)].map((n) => n.kind));
         return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
     }
 
@@ -127,19 +130,17 @@ export class Usage {
         return external && [...this.res.addressTaken].some((p) => canReach(this.res, p, to));
     }
 
-    private direct(items: unknown, scope: Scope): { touched: Set<Decl>; written: Set<Decl>; called: Set<Proc> } {
+    private direct(items: unknown): { touched: Set<Decl>; written: Set<Decl>; called: Set<Proc> } {
         const touched = new Set<Decl>(), written = new Set<Decl>(), called = new Set<Proc>();
         const touch = (sym: Sym | undefined): void => {
             if (sym?.kind === "proc") called.add(sym.proc);
             for (const d of this.declsOf(sym)) touched.add(d);
         };
-        for (const node of nodes(items)) {
+        for (const node of ownNodes(items)) {
             touch(this.res.symOf.get(node as LValue & Node));
             const s = node as Item;
-            if (s.kind === "call") touch(scope.lookup(s.name));
-            else if (s.kind === "iter") {
-                touch(scope.lookup(s.var));
-                const counter = this.declOf(scope.lookup(s.var));
+            if (s.kind === "iter") {
+                const counter = this.declOf(this.res.symOf.get(s));
                 if (counter) written.add(counter);
             } else if (s.kind === "assign" || node.kind === "embed") {
                 const { targets, target } = node as { targets?: AssignStmt["targets"]; target?: EmbedExpr["target"] };

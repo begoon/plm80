@@ -246,9 +246,17 @@ test("REENTRANT procedures", () => {
     expect(() => run(r("CALL R(.G); A = PUT(.X);"))).not.toThrow();
 });
 
-test("DECLARE inside DO is refused, not ignored", () => {
-    expect(() => run(`DECLARE I BYTE; DO; DECLARE I ADDRESS; I = 1; END;`)).toThrow(/1:29: DECLARE of 'I' inside DO is not supported yet/);
-    expect(() => run(`P: PROCEDURE; DECLARE A BYTE; IF A THEN DO; DECLARE B BYTE; END; END P;`)).toThrow(/DECLARE of 'B' inside DO/);
+test("names of a block are known only in it", () => {
+    expect(() => run(`DO; DECLARE A BYTE; A = 1; END; A = 2;`)).toThrow(/undefined/);
+    expect(() => run(`DO; P: PROCEDURE; END P; CALL P; END; CALL P;`)).toThrow(/undefined/);
+    expect(() => run(`DO; DECLARE A BYTE; DECLARE A BYTE; END;`)).toThrow(/duplicate declaration of 'A'/);
+    expect(() => run(`P: PROCEDURE REENTRANT; DO; DECLARE A BYTE INITIAL (1); A = 1; END; END P;`)).toThrow(/cannot have INITIAL in REENTRANT/);
+    expect(() => run(`P: PROCEDURE (A); DECLARE A BYTE DATA (1); END P;`)).toThrow(/parameter 'A' cannot have AT, INITIAL or DATA/);
+});
+
+test("GO TO may leave a nested procedure only for the main program", () => {
+    expect(() => run(`P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; L: ; END P; CALL P;`)).toThrow(/GO TO 'L' would leave 'Q'/);
+    expect(() => run(`P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; END P; CALL P; L: ;`)).not.toThrow();
 });
 
 test("GO TO an address: where it cannot work", () => {

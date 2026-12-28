@@ -1,4 +1,4 @@
-import type { Decl, Proc, Program } from "./ast.ts";
+import type { Decl, Proc } from "./ast.ts";
 import type { Resolution, Sym } from "./sema.ts";
 
 /*  Assigns every symbol its own asm label.
@@ -18,17 +18,16 @@ export class Labels {
     private readonly byNode = new Map<Decl | Proc | Sym, string>();
     private readonly taken = new Set<string>();
 
-    constructor(program: Program, res: Resolution) {
-        const procs = program.items.filter((it) => it.kind === "proc");
+    constructor(res: Resolution) {
+        const { procs } = res;
         const addLocals = (proc: Proc): void => {
-            for (const it of proc.body) {
-                if (it.kind === "decl") this.add(it, `${proc.name}_${it.name}`);
-            }
+            for (const d of res.declsOf.get(proc)!) this.add(d, `${proc.name}_${d.name}`);
         };
         for (const proc of procs) this.add(proc, proc.name);
         for (const proc of procs) if (proc.at !== undefined) addLocals(proc);
-        for (const it of program.items) if (it.kind === "decl") this.add(it, it.name);
+        for (const d of res.declsOf.get(null)!) this.add(d, d.name);
         for (const proc of procs) if (proc.at === undefined) addLocals(proc);
+        this.add(res.memory, res.memory.name);
 
         for (const sym of res.global.symbols()) {
             if (sym.kind === "label") this.add(sym, sym.name);
@@ -39,6 +38,10 @@ export class Labels {
             }
         }
     }
+
+    // `decl` is part of something that has a label: `place` is that label, and
+    // maybe a distance from it.
+    alias(decl: Decl, place: string): void { this.byNode.set(decl, place); }
 
     ofDecl(decl: Decl): string { return this.get(decl); }
     ofProc(proc: Proc): string { return this.get(proc); }

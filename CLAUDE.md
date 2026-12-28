@@ -34,7 +34,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | `src/lexer.ts` | `tokenize(source) -> Token[]`. Keywords (case-insensitive), identifiers, numeric literals with radix suffixes (`H` `B` `O` `Q` `D`), single-quoted strings with `''` escape, block comments `/* ... */`, compound punctuation (`:=` `<>` `<=` `>=`). |
 | `src/ast.ts` | Discriminated-union AST types. Top level is a `Program` of `Item = Decl \| Proc \| Stmt`. |
 | `src/parser.ts` | Recursive-descent parser. `parse(tokens) -> Program`. Throws `ParseError` with source position. |
-| `src/sema.ts` | Two-pass analyzer: hoist decls/procs/labels, then walk statements and type expressions. Produces `Resolution { global, scopeOf, symOf, typeOf, sigOf }` via maps — **does not rewrite the AST**. Throws `SemaError`. |
+| `src/sema.ts` | Two-pass analyzer: hoist decls/procs/labels, then walk statements and type expressions. Produces `Resolution { global, scopeOf, symOf, typeOf, sigOf, procs, declsOf }` via maps — **does not rewrite the AST**. Throws `SemaError`. |
 | `src/codegen.ts` | Tree-walking emitter → asm8 text. Consults `Resolution` for symbol kinds and label names. Throws `CodegenError` for unsupported constructs (always with a position and a hint). |
 | `src/asm.ts` | Instruction objects (`Line`) and their asm8 text form. |
 | `src/peephole.ts` | Jump simplification and redundant-load removal on the instruction stream. `AT` variables are volatile. |
@@ -58,21 +58,25 @@ Sema enforces register width matches param type; `REGS` without `AT` is a parse 
 
 Conditions test bit 0 only (`condJump`), as Intel does; comparisons give 0FFh or 0.
 
-Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` (`res.leaves`; `passParams` loads BC/DE from the slots first).
+Scopes: every `DO` with declarations is a `block` scope; procedures nest. Later stages must not look names up again: use `res.symOf` (also set for `call`, `iter` and `goto` statements), `res.procs` (all procedures) and `res.declsOf` (variables by owning procedure, `null` = main, blocks included). Walk code with `ownNodes` to leave out nested procedures. Labels are one namespace per procedure (`hoistLabels`). A module `NAME: DO; ... END NAME;` is unwrapped by `moduleBody` in the parser.
+
+`AT` holds an expression: a number gets an `equ` (`absolute`), part of another variable an alias like `x+1` (`Labels.alias`, `overlaid`), so the peephole pass sees one base label. `DATA` goes first in the data section, outside the frames (`isFrameVar`); `MEMORY` is a label at its end.
+
+Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` or an address variable (`res.leaves`; `passParams` loads BC/DE from the slots first).
 
 Expressions with side effects: `:=` is an `embed` node. `hasCall(e)` without a target is true for it, `assigns(e)` finds it. Order is left to right, indexes on the left of an assignment first (`addressesFirst`). A `push b` / `pop b` pair must not enclose the evaluation of an `embed` whose target is in BC: `emitCall` pushes after the arguments, and `Usage.pinned` covers the calls that cannot.
 
 Strings of one or two characters are numbers in the parser (`charValue`), except alone in `INITIAL (...)` or `.(...)`, which use `constantList`.
 
-Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
+An `embed` is computed at its own width, whatever is wanted around it. Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
 
-Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`. Predeclared but not reserved (a declaration wins): `LENGTH` / `LAST` / `SIZE` (folded, `res.constOf`), `DEC(a + b)`, `CALL MOVE`, `CALL TIME`, `INPUT(n)`, `OUTPUT(n) = x` (`res.predeclared`).
+Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`. Predeclared but not reserved (a declaration wins): `LENGTH` / `LAST` / `SIZE` (folded, `res.constOf`), `DEC(a + b)`, `DOUBLE(x)`, `MEMORY`, `CALL MOVE`, `CALL TIME`, `INPUT(n)`, `OUTPUT(n) = x` (`res.predeclared`).
 
 **Codegen gaps raising `CodegenError`:** strings longer than two characters used as numbers.
 
 `*` `/` `MOD` are supported for both BYTE and WORD via runtime helpers in `src/runtime.ts` (`rt_mul8`, `rt_div8`, `rt_mod8`, `rt_mul16`, `rt_div16`, `rt_mod16`). The codegen tracks which helpers are referenced and appends only those to the output, after the user procs and before the data section. Helpers follow the same ABI as user procs: byte ops take A=lhs, B=rhs and return result in A; word ops take HL=lhs, DE=rhs and return result in HL.
 
-**Rejected outright (for v0):** `DECLARE` inside `DO` (it was once ignored silently, so keep the error until block scopes exist), nested procedures, nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
+**Rejected outright (for v0):** nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
 
 Adding a feature typically touches: lexer (if a new keyword), `ast.ts` (if a new node shape), parser, sema (resolution/typing), codegen (emission), and a test per stage.
 

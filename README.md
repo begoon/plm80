@@ -24,10 +24,11 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Area | Supported |
 | --- | --- |
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
-| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
+| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `DATA(...)` for constants, `(*)` for a size counted from the values, `AT (addr)` or `AT (.NAME(3))` for placement, `DECLARE name BASED ptr TYPE` for access through a pointer, `LABEL` (accepted, not needed) |
+| Blocks | `DECLARE` and procedures inside any `DO ... END` or procedure, known only there; a whole program as `NAME: DO; ... END NAME;` |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
 | Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
-| Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `INPUT(port)` |
+| Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `DOUBLE(b)`, `MEMORY` (the bytes after the program), `INPUT(port)` |
 | Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE` |
 | Values in expressions | `'A'` and `'AB'` as numbers, `(A := B + 1)`, `.('TEXT', 13, 10)` and `.'TEXT'` for the address of constants |
 
@@ -35,10 +36,10 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- Nested procedures, and `DECLARE` inside a `DO` block.
+- `$` control lines, `PUBLIC` and `EXTERNAL`.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
-- Built-ins: `DOUBLE`, `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `MEMORY`, `STACKPTR`, and `PLUS` / `MINUS`.
+- Built-ins: `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `STACKPTR`, and `PLUS` / `MINUS`.
 
 ---
 
@@ -172,7 +173,9 @@ CALL BDOS(0, 0);
 EOF
 ```
 
-`GO TO` a number leaves for that address with the procedure's parameters in `C` and `E` (`BYTE`) or `BC` and `DE` (`ADDRESS`), as Intel's compiler passes them. The routine there returns to the caller of the procedure, with a result in `A` or `HL`.
+`GO TO` a number leaves for that address with the procedure's parameters in `C` and `E` (`BYTE`) or `BC` and `DE` (`ADDRESS`), as Intel's compiler passes them. The routine there returns to the caller of the procedure, with a result in `A` or `HL`. `GO TO` a variable does the same for the address it holds.
+
+Two things differ from Intel's compiler. `DATA` is stored with the variables after the code, not between the procedures, so a program cannot use it to find the address of the procedure that follows. A label must be unique in its procedure, also across `DO` blocks.
 
 ---
 
@@ -327,12 +330,11 @@ Rough ordering, highest leverage first within each group.
 
 ### Language features
 
-1. **Nested procedures.**
-2. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
-3. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-4. **`DATA`, `(*)` sizes and `AT (.X)`**, and the other gaps listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
-5. **Remaining built-ins.** `DOUBLE`, shifts through carry and the CPU flags.
-6. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
+1. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
+2. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
+3. **Control lines and the other gaps** listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
+4. **Remaining built-ins.** Shifts through carry and the CPU flags.
+5. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 
 ### Tooling and quality
 

@@ -462,3 +462,26 @@ test("an interrupt procedure saves only the registers it uses", () => {
     expect(out).toMatch(/tick:\n\s+push h\n[^]*\s+pop\s+h\n\s+ei\n\s+ret/);
     expect(out).not.toMatch(/push (psw|b|d)/);
 });
+
+test("a module of procedures is a library and keeps them all", () => {
+    expect(compile(`M: DO; P: PROCEDURE; END P; END M;`)).toMatch(/^p:/m);
+});
+
+test("a variable a handler changes by another name is read again", () => {
+    const src = (at: string): string => compile(`DECLARE (V, A, B) ADDRESS, V2 ADDRESS ${at};
+        H: PROCEDURE INTERRUPT 7; V2 = 1; END H; A = V; B = V;`);
+    expect(src("AT (.V)").match(/lhld v$/gm)).toHaveLength(2);
+    expect(src("").match(/lhld v$/gm)).toHaveLength(1);
+});
+
+test("a nested procedure's loop keeps its own counter in a register", () => {
+    const out = compile(`DECLARE T (9) BYTE; P: PROCEDURE; DECLARE J BYTE;
+        Q: PROCEDURE; DO J = 1 TO 3; T(J) = 2; END; END Q; CALL Q; CALL Q; END P; CALL P;`);
+    expect(out).not.toMatch(/sta +p_j/);
+});
+
+test("a procedure declared in a loop is not part of its code", () => {
+    const out = compile(`DECLARE (I, N) BYTE, T (9) BYTE; H: PROCEDURE; N = I; I = 5; END H;
+        DO I = 0 TO 8; DO; Q: PROCEDURE; CALL H; END Q; T(I) = 1; END; END; CALL H;`);
+    expect(out).toMatch(/inr +c/);
+});

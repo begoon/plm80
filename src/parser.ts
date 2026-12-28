@@ -1,6 +1,7 @@
 import type { Keyword, Pos, Token } from "./token.ts";
+import { nodes } from "./ast.ts";
 import type {
-    BinOp, Decl, Expr, IterStmt, Item, LValue, Member, MemberRef, PlmType, Proc, Program, Stmt,
+    BinOp, Decl, Expr, GotoStmt, IterStmt, Item, LValue, Member, MemberRef, PlmType, Proc, Program, Stmt,
 } from "./ast.ts";
 
 export class ParseError extends Error {
@@ -16,6 +17,7 @@ export function parse(tokens: Token[]): Program {
 
 class Parser {
     private i = 0;
+    private label: string | undefined;      // the one just read, if any
     constructor(private readonly toks: Token[]) {}
 
     private peek(offset = 0): Token {
@@ -47,7 +49,8 @@ class Parser {
     }
     private eatIdent(): Token {
         const t = this.at();
-        if (t.kind !== "ident") throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
+        // Intel's PL/M-80 has no WORD type, so programs use it as a name.
+        if (t.kind !== "ident" && !this.isKw("WORD")) throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
         this.i++;
         return t;
     }
@@ -73,7 +76,7 @@ class Parser {
                 this.i += 2;
             } else this.collectItem(items);
         }
-        return { kind: "program", items, pos, ...(origin !== undefined ? { origin } : {}) };
+        return { kind: "program", items: moduleBody(items), pos, ...(origin !== undefined ? { origin } : {}) };
     }
 
     // EOF closes a program, unless it is the name of something.
@@ -217,39 +220,52 @@ class Parser {
             while (this.isPunct(",")) { this.eatPunct(","); names.push(this.declaredName()); }
             this.eatPunct(")");
         } else names.push(this.declaredName());
-        const type = this.typeSpec(this.dimension());
-        if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL"))) {
+        // Labels need no declaration.
+        if (this.isKw("LABEL")) { this.eatKw("LABEL"); return; }
+        // (*) takes the size from the values; so does DATA without a type.
+        const open = this.isPunct("(") && this.isPunct("*", 1) && this.isPunct(")", 2);
+        if (open) this.i += 3;
+        const size = open ? OPEN_SIZE : this.dimension();
+        let type: PlmType = this.isKw("DATA") ? { kind: "array", element: "byte", size: size ?? OPEN_SIZE } : this.typeSpec(size);
+        if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL") || this.isKw("DATA"))) {
             throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
         }
         let initial: Expr[] | undefined;
-        let at: number | undefined;
+        let at: Expr | undefined;
         if (this.isKw("AT")) {
-            this.eatKw("AT");
-            at = this.parseAtAddress();
-            if (names.length > 1) {
-                throw new ParseError(
-                    `AT not allowed with multi-name DECLARE; declare names separately`,
-                    kw.pos,
-                );
-            }
+            const { pos } = this.eatKw("AT");
+            at = this.isPunct("(") ? this.parenExpr() : { kind: "num", value: this.parseAtAddress(), pos };
         }
-        if (this.isKw("INITIAL")) {
-            if (at !== undefined) throw new ParseError(`INITIAL cannot combine with AT`, kw.pos);
-            this.eatKw("INITIAL");
+        const data = this.isKw("DATA");
+        if (data || this.isKw("INITIAL")) {
+            const word = this.at().text;
+            if (at !== undefined) throw new ParseError(`${word} cannot combine with AT`, kw.pos);
+            this.i++;
             initial = this.constantList();
+            if (type.kind === "array" && type.size === OPEN_SIZE) {
+                const bytes = type.element === "byte";
+                type = { ...type, size: initial.reduce((n, e) => n + (bytes && e.kind === "str" ? e.value.length : 1), 0) };
+            }
             // Several names take one value each, in order.
             if (names.length > 1 && (type.kind === "array" || type.kind === "struct" || initial.some((e) => e.kind === "str" && e.value.length > 1))) {
-                throw new ParseError(`INITIAL with several names is only for scalars; declare names separately`, kw.pos);
+                throw new ParseError(`${word} with several names is only for scalars; declare names separately`, kw.pos);
             }
             const room = type.kind === "array" || type.kind === "struct" ? Infinity : names.length;
-            if (initial.length > room) throw new ParseError(`too many INITIAL values: ${initial.length} for ${room}`, kw.pos);
+            if (initial.length > room) throw new ParseError(`too many ${word} values: ${initial.length} for ${room}`, kw.pos);
+        }
+        if ((type.kind === "array" && type.size === OPEN_SIZE) || (type.kind === "struct" && type.count === OPEN_SIZE)) {
+            throw new ParseError(`(*) needs INITIAL or DATA values to count, and a type that is not a STRUCTURE`, kw.pos);
         }
 
         for (const [i, n] of names.entries()) {
             const base: Decl = { kind: "decl", name: n.name, type, pos: n.pos };
             const values = names.length > 1 ? initial?.slice(i, i + 1) : initial;
             if (values && values.length > 0) base.initial = values;
-            if (at !== undefined) base.at = at;
+            if (data) base.data = true;
+            // Several names at one address follow each other.
+            if (at !== undefined) {
+                base.at = i === 0 ? at : { kind: "bin", op: "+", lhs: at, rhs: { kind: "num", value: i * bytesOf(type), pos: n.pos }, pos: n.pos };
+            }
             if (n.based !== undefined) base.based = n.based;
             out.push(base);
         }
@@ -370,15 +386,18 @@ class Parser {
 
     private statement(): Stmt {
         const t = this.at();
+        const label = this.label;
+        this.label = undefined;
 
         if (t.kind === "ident" && this.isPunct(":", 1) && !this.isKw("PROCEDURE", 2)) {
             this.i++;
             this.eatPunct(":");
+            this.label = t.text;
             return { kind: "label", name: t.text, pos: t.pos };
         }
 
         if (this.isKw("IF")) return this.ifStmt();
-        if (this.isKw("DO")) return this.doStmt();
+        if (this.isKw("DO")) return this.doStmt(label);
         if (this.isKw("CALL")) return this.callStmt();
         if (this.isKw("RETURN")) return this.returnStmt();
         if (this.isKw("GO") || this.isKw("GOTO")) return this.gotoStmt();
@@ -403,13 +422,14 @@ class Parser {
         return { kind: "if", cond, then, ...(elseS ? { else: elseS } : {}), pos: kw.pos };
     }
 
-    private doStmt(): Stmt {
+    // `label` is the name in front, which END may repeat.
+    private doStmt(label: string | undefined): Stmt {
         const kw = this.eatKw("DO");
         if (this.isKw("WHILE")) {
             this.eatKw("WHILE");
             const cond = this.expression();
             this.eatPunct(";");
-            const body = this.doBody(kw.pos);
+            const body = this.doBody(kw.pos, label);
             return { kind: "while", cond, body, pos: kw.pos };
         }
         if (this.isKw("CASE")) {
@@ -421,8 +441,7 @@ class Parser {
                 if (this.eof()) throw new ParseError(`unterminated DO CASE`, kw.pos);
                 cases.push(this.statement());
             }
-            this.eatKw("END");
-            this.eatPunct(";");
+            this.endDo(label);
             return { kind: "case", selector, cases, pos: kw.pos };
         }
         if (this.peek().kind === "ident" && this.isPunct("=", 1)) {
@@ -434,24 +453,33 @@ class Parser {
             let step: Expr | undefined;
             if (this.isKw("BY")) { this.eatKw("BY"); step = this.expression(); }
             this.eatPunct(";");
-            const body = this.doBody(kw.pos);
+            const body = this.doBody(kw.pos, label);
             const s: IterStmt = { kind: "iter", var: varTok.text, from, to, body, pos: kw.pos };
             if (step) s.step = step;
             return s;
         }
         this.eatPunct(";");
-        const body = this.doBody(kw.pos);
+        const body = this.doBody(kw.pos, label);
         return { kind: "do", body, pos: kw.pos };
     }
 
-    private doBody(startPos: Pos): Item[] {
+    private endDo(label: string | undefined): void {
+        this.eatKw("END");
+        const t = this.at();
+        if (t.kind === "ident") {
+            this.i++;
+            if (t.text !== label) throw new ParseError(`END ${t.text} does not match ${label ? `${label}: DO` : "a DO without a label"}`, t.pos);
+        }
+        this.eatPunct(";");
+    }
+
+    private doBody(startPos: Pos, label: string | undefined): Item[] {
         const body: Item[] = [];
         while (!this.isKw("END")) {
             if (this.eof()) throw new ParseError(`unterminated DO`, startPos);
             this.collectItem(body);
         }
-        this.eatKw("END");
-        this.eatPunct(";");
+        this.endDo(label);
         return body;
     }
 
@@ -674,7 +702,7 @@ class Parser {
             this.eatPunct(")");
             return e;
         }
-        if (t.kind === "ident") {
+        if (t.kind === "ident" || this.isKw("WORD")) {
             this.i++;
             if (this.isPunct("(")) {
                 this.eatPunct("(");
@@ -695,4 +723,22 @@ class Parser {
         }
         throw new ParseError(`unexpected '${t.text}'`, t.pos);
     }
+}
+
+// Stands for the size (*) until the values are counted.
+const OPEN_SIZE = -1;
+
+function bytesOf(t: PlmType): number {
+    if (t.kind === "struct") return t.stride * (t.count ?? 1);
+    if (t.kind === "array") return t.size * (t.element === "byte" ? 1 : 2);
+    return t.kind === "byte" ? 1 : 2;
+}
+
+// An Intel module is one big block, NAME: DO; ... END NAME; - unless something
+// jumps to NAME, which makes it a loop.
+function moduleBody(items: Item[]): Item[] {
+    const [name, block] = items;
+    if (items.length !== 2 || name?.kind !== "label" || block?.kind !== "do") return items;
+    for (const n of nodes(block)) if (n.kind === "goto" && (n as GotoStmt).label === name.name) return items;
+    return block.body;
 }

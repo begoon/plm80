@@ -7,7 +7,7 @@ export const KEYWORDS = [
     "BASED", "AT", "DATA", "INITIAL", "LITERALLY",
     "PUBLIC", "EXTERNAL", "REENTRANT", "INTERRUPT",
     "AND", "OR", "XOR", "NOT", "MOD",
-    "PLUS", "MINUS", "EQ", "LT", "GT", "LE", "GE", "NE",
+    "PLUS", "MINUS",
     "HIGH", "LOW",
     "STRUCTURE", "HALT", "ENABLE", "DISABLE",
     "REGS",
