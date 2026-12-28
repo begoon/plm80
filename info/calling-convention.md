@@ -26,7 +26,7 @@ If two symbols would get the same label (a global `FOO_A` next to parameter `A` 
 
 **The caller does not assume that any register survives a `call`.** Our expression codegen spills every live intermediate to memory (via `push psw` for a byte or `push h` for a word on the CPU stack, or to a named slot for arguments) before evaluating anything that might emit another `call`. This is why procedures do not need to save callee-state to be usable from generated code.
 
-An innermost loop may keep one variable in `C` or `BC`. It saves `BC` around calls itself, and writes the variable back to memory when the loop ends or is left by `RETURN` or `GO TO`. Variables that a called procedure uses, whose address is taken, or that are declared `AT` always stay in memory. If hand-written code needs to watch a variable while a loop runs, declare it `AT` or take its address.
+A loop may keep one variable in `C` or `BC`. It saves `BC` around calls itself, and writes the variable back to memory when the loop ends or is left by `RETURN` or `GO TO`. A counter used only inside its own `DO` loops may never be written to memory at all. Variables that a called procedure uses, whose address is taken, or that are declared `AT` always stay in memory. If hand-written code needs to watch a variable while a loop runs, declare it `AT` or take its address.
 
 Concretely, internal procedures clobber `A`, flags, `B`, `C`, `D`, `E`, `H`, `L` freely. The only invariant they honor is:
 - On entry, the runtime stack (`SP`) is balanced.

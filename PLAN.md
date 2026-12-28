@@ -47,7 +47,7 @@ Correctness first, then speed and size. Ticked items are done.
 
 ## 6. Later
 
-- [x] Loop variables in registers (one per innermost loop)
+- [x] Loop variables in registers, for inner and outer loops
 - [ ] Share static slots between procedures that are never active together
 
 ## Open questions

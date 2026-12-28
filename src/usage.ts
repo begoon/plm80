@@ -8,8 +8,8 @@ import { canReach, type Resolution, type Scope, type Sym } from "./sema.ts";
 type Node = { kind: string };
 
 export type LoopUsage = {
-    // No loops inside, and no labels that could be jumped to.
-    simple: boolean;
+    labels: boolean;        // has labels, so it could be entered by a jump
+    exits: boolean;         // has a RETURN or GO TO, so it can be left half-way
     touched: Set<Decl>;     // by the loop itself
     written: Set<Decl>;     // by the loop itself
     outside: Set<Decl>;     // by the procedures it may call
@@ -17,6 +17,8 @@ export type LoopUsage = {
 
 export class Usage {
     private readonly addressed = new Set<Decl>();
+    private readonly usedIn = new Map<Decl, Scope>();
+    private readonly outlives = new Set<Decl>();    // see isCounterOnly
     private readonly byProc = new Map<Proc, Set<Decl>>();
 
     constructor(program: Program, private readonly res: Resolution) {
@@ -25,12 +27,43 @@ export class Usage {
             const decl = this.declOf(res.symOf.get(node as LValue & Node));
             if (decl) this.addressed.add(decl);
         }
+        this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
+        for (const [proc, scope] of res.scopeOf) this.findCounters(proc.body, scope);
         for (const [proc, scope] of res.scopeOf) this.byProc.set(proc, this.direct(proc.body, scope).touched);
     }
 
     // Only named accesses can reach it: not at a fixed address, not pointed at.
     isPrivate(d: Decl): boolean {
         return d.at === undefined && d.based === undefined && !this.addressed.has(d);
+    }
+
+    // Is it used only inside DO loops that count with it?  Then its value does
+    // not matter once the outermost such loop is over.  All uses must be in one
+    // procedure, so that no call from one of the loops reaches another.
+    isCounterOnly(d: Decl): boolean {
+        return this.isPrivate(d) && !this.outlives.has(d);
+    }
+
+    private findCounters(items: Item[], scope: Scope): void {
+        const visit = (x: unknown, counters: Set<Decl>): void => {
+            if (typeof x !== "object" || x === null) return;
+            for (const d of this.declsOf(this.res.symOf.get(x as LValue))) {
+                if (!counters.has(d) || (this.usedIn.get(d) ?? scope) !== scope) this.outlives.add(d);
+                this.usedIn.set(d, scope);
+            }
+            const s = x as Stmt;
+            const counter = s.kind === "iter" ? this.declOf(scope.lookup(s.var)) : undefined;
+            if (s.kind === "iter" && counter) {
+                if ((this.usedIn.get(counter) ?? scope) !== scope) this.outlives.add(counter);
+                this.usedIn.set(counter, scope);
+                visit(s.from, counters);
+                const inside = new Set(counters).add(counter);
+                for (const part of [s.to, s.step, s.body]) visit(part, inside);
+                return;
+            }
+            for (const [key, value] of Object.entries(x)) if (key !== "pos") visit(value, counters);
+        };
+        visit(items, new Set());
     }
 
     // `parts` are the pieces of the loop that run on every iteration.
@@ -42,8 +75,8 @@ export class Usage {
                 for (const d of decls) outside.add(d);
             }
         }
-        const simple = ![...nodes(parts)].some((n) => ["while", "iter", "label"].includes(n.kind));
-        return { simple, touched, written, outside };
+        const kinds = new Set([...nodes(parts)].map((n) => n.kind));
+        return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
     }
 
     // Can `from` get to `to` through an external routine?  Such a routine may
@@ -57,11 +90,7 @@ export class Usage {
         const touched = new Set<Decl>(), written = new Set<Decl>(), called = new Set<Proc>();
         const touch = (sym: Sym | undefined): void => {
             if (sym?.kind === "proc") called.add(sym.proc);
-            const decl = this.declOf(sym);
-            if (!decl) return;
-            touched.add(decl);
-            const pointer = this.declOf(this.res.baseOf.get(decl));
-            if (pointer) touched.add(pointer);
+            for (const d of this.declsOf(sym)) touched.add(d);
         };
         for (const node of nodes(items)) {
             touch(this.res.symOf.get(node as LValue & Node));
@@ -81,6 +110,12 @@ export class Usage {
         return { touched, written, called };
     }
 
+    // The variable itself and, if it is BASED, its pointer.
+    private declsOf(sym: Sym | undefined): Decl[] {
+        const decl = this.declOf(sym);
+        const pointer = decl && this.declOf(this.res.baseOf.get(decl));
+        return [decl, pointer].filter((d) => d !== undefined);
+    }
     private declOf(sym: Sym | undefined): Decl | undefined {
         return sym?.kind === "var" || sym?.kind === "param" ? sym.decl : undefined;
     }

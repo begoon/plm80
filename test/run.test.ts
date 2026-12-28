@@ -378,6 +378,46 @@ describe("loop variables in registers", () => {
             ADD: PROCEDURE; W = W + B; END ADD;
             W = 0; DO P = .T TO .T + 2; CALL ADD; END; R = W;`)).toBe(51);
     });
+    test("nested loops: the outer counter survives, starts and limits the inner one", () => {
+        expect(word(`W = 0; DO X = 1 TO 9; DO Y = X TO 9; W = W + 1; END; W = W + X; END; R = W;`)).toBe(90);
+        expect(word(`W = 0; DO X = 1 TO 9; DO Y = 1 TO X; W = W + Y; END; W = W + X; END; R = W;`)).toBe(210);
+        expect(word(`W = 0; DO X = 1 TO 9; DO Y = 1 TO 5; W = W + Y; END; W = W + X; END; R = W;`)).toBe(180);
+    });
+    test("leaving nested loops half-way keeps both counters and the stack", () => {
+        expect(word(`
+            DECLARE (G, H) BYTE;
+            FIND: PROCEDURE (N) BYTE; DECLARE N BYTE;
+                DO G = 1 TO 9; V = V + G; DO H = 1 TO 9; IF H = N THEN RETURN 1; V = V + H + H; END; END;
+                RETURN 0;
+            END FIND;
+            V = 0; X = FIND(4); R = G * 1000 + H * 100 + X;`)).toBe(1401);
+    });
+    test("an inner loop may count with the outer counter", () => {
+        expect(word(`W = 0; DO X = 0 TO 9; W = W + 1; Y = X + 2; DO X = X TO Y; W = W + 10; END; W = W + X; END; R = W;`)).toBe(114);
+    });
+    test("a loop may start from what the last one left in the same counter", () => {
+        expect(word(`W = 0; DO X = 0 TO 4; W = W + X; END; DO X = X TO 7; W = W + 100; END; R = W;`)).toBe(310);
+    });
+    test("an inner loop that moves the outer counter stores it", () => {
+        expect(word(`
+            V, W = 0;
+            DO X = 0 TO 50;
+                W = W + W + 1; W = W + W + 1; W = W + W + 1; W = W + W + 1; W = W + W + 1; W = W + W + 1;
+                V = V + 1; Y = 0;
+                DO WHILE Y < 3; X = X + 1; X = X + 2; X = X + 1; Y = Y + 1; END;
+            END; R = V;`)).toBe(4);
+    });
+    test("a counter shared with a called procedure's loop is stored", () => {
+        expect(word(`
+            RUN: PROCEDURE; DO X = 1 TO 8; W = W + X; END; END RUN;
+            W = 0; DO X = 0 TO 9; W = W + X; CALL RUN; W = W + X; END; R = W;`)).toBe(45);
+    });
+    test("a counter read through a label inside the loop is stored", () => {
+        expect(byte(`
+            Y = 0; DO X = 0 TO 3; AGAIN: Y = Y + 1; END;
+            DO V = 0 TO 100; W = W + V; END;
+            IF Y < 6 THEN GOTO AGAIN; Q = Y * 10 + X;`)).toBe(66);
+    });
     test("multiple assignment to a register and memory", () => {
         expect(word(`
             DECLARE A ADDRESS(4); W = 0;

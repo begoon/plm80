@@ -164,7 +164,7 @@ test("DO I = a TO b emits init, head, body, step, loop", () => {
     `);
     expect(out).toMatch(/^L\d+_iter:/m);
     expect(out).toMatch(/inr\s+c/);
-    expect(out).toMatch(/sta\s+i/);
+    expect(out).not.toMatch(/sta\s+i/);      // nothing reads I after the loop
     const sections = asm(out);
     expect(sections.length).toBe(1);
 });

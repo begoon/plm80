@@ -201,6 +201,8 @@ function isSafe(e: Node): boolean {
     interpreter, then every variable is compared.                       */
 
 let labels = 0;     // for unique GOTO targets
+let readAfter = true;       // whether this program looks at counters after their loops
+const running: { name: string; now(): number }[] = [];      // counters of the enclosing loops
 type Step = { text: string; run(): void };
 
 const B_NAMES = ["X", "Y", "Z"] as const, W_NAMES = ["U", "V", "W"] as const;
@@ -268,8 +270,11 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             const wide = rand(2) === 1, k = `${wide ? "M" : "K"}${loops}`, bits: Width = wide ? 16 : 8;
             const from = rand(4), to = pick([0, 3, 5, wide ? 65535 : 255]), by = to > 5 ? (wide ? 20000 : 60) : 1 + rand(3);
             const limit = rand(3) === 0 ? `(N0 + ${to})` : String(to), step = rand(3) === 0 ? `(N0 + ${by})` : String(by);
-            const steps = Array.from({ length: 1 + rand(3) }, () => genStmt(rand, depth - 1, loops + 1));
             let now = 0, left = false;
+            running.push({ name: k, now: () => now });
+            const steps = Array.from({ length: 1 + rand(3) }, () => genStmt(rand, depth - 1, loops + 1));
+            const around = pick(running);
+            running.pop();
             const uses: Step[] = [
                 { text: `U = U + ${k};`, run: () => { WORDS.U = mask(WORDS.U + now, 16); } },
                 { text: `X = X XOR ${k};`, run: () => { BYTES.X = mask(BYTES.X ^ now, 8); } },
@@ -280,11 +285,13 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
                 { text: `IF ${k} >= Y THEN Z = ${k} / 3;`, run: () => { if (now >= BYTES.Y) BYTES.Z = mask(Math.floor(now / 3), 8); } },
                 { text: `W = ID(${k}, W) + SHR(${k}, N1);`, run: () => { WORDS.W = mask(now - WORDS.W + (now >> 1), 16); } },
                 { text: `CALL SETX(${k});`, run: () => { const v = mask(now, 8); BYTES.X = v; if (v > 100) WORDS.U = v; } },
+                { text: `W = W + ${around.name};`, run: () => { WORDS.W = mask(WORDS.W + around.now(), 16); } },
+                { text: `BA(${around.name} AND 7) = ${k};`, run: () => { BA[around.now() & 7] = mask(now, 8); } },
                 { text: `${k} = ${k} + 1;`, run: () => { now = mask(now + 1, bits); } },
             ];
             for (let n = rand(3); n > 0; n--) steps.splice(rand(steps.length + 1), 0, pick(uses));
             // Leave early through a GOTO; the counter must be in memory by then.
-            const out = `OUT${labels++}`, at = pick([2, 3, 5]), jumps = rand(4) === 0;
+            const after = readAfter, out = `OUT${labels++}`, at = pick([2, 3, 5]), jumps = rand(4) === 0;
             if (jumps) {
                 steps.splice(rand(steps.length + 1), 0, {
                     text: `IF ${k} = ${at} THEN GOTO ${out};`, run: () => { left = now === at; },
@@ -292,7 +299,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             }
             return {
                 text: `DO ${k} = ${from} TO ${limit}${by === 1 ? "" : ` BY ${step}`}; ${steps.map((s) => s.text).join(" ")} END;` +
-                    `${jumps ? ` ${out}:` : ""} Y = Y + ${k};`,
+                    `${jumps ? ` ${out}:` : ""}${after ? ` Y = Y + ${k};` : ""}`,
                 run: () => {
                     left = false;
                     for (now = from; now <= to; ) {
@@ -301,7 +308,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
                         now += by;
                         if (now !== mask(now, bits)) { now = mask(now, bits); break; }
                     }
-                    BYTES.Y = mask(BYTES.Y + now, 8);
+                    if (after) BYTES.Y = mask(BYTES.Y + now, 8);
                 },
             };
         }
@@ -329,6 +336,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         BA.splice(0, 8, ...ba);
         WA.splice(0, 8, ...wa);
         ST.splice(0, 4, ...structuredClone(st));
+        readAfter = rand(2) === 0;
         const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
         const text = body.map((s) => s.text).join("\n");
         const src = `

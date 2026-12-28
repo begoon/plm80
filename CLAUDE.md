@@ -47,7 +47,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 Two conventions live side by side. Details are in `info/calling-convention.md`.
 
 - **Default (internal + plain `AT`)**: arguments written to static slots named `<proc>_<param>` (lowercased), result in `A` (byte) or `HL` (word/address), all registers clobbered by callee. Safe because live intermediates are pushed before anything that might `call` (`hasCall`), and `B`/`C` hold one only across code that `keepsBC`.
-- **Register variable**: an innermost loop may keep one private scalar in `C` or `BC` (`emitLoop` tries every candidate and keeps the cheapest by `cost`). While `this.reg` is set, scratch use of `B`/`C` must go through `bFree()`, calls and runtime helpers are wrapped in `push b`/`pop b`, and `spill()` runs before control leaves the loop.
+- **Register variable**: a loop may keep one private scalar in `C` or `BC` (`emitLoop` tries every candidate and keeps the cheapest by `cost`). An inner loop either leaves an outer variable in place or evicts it to the stack or to memory (`emitLoopWith`). While `this.reg` is set, scratch use of `B`/`C` must go through `bFree()`, calls and runtime helpers are wrapped in `push b`/`pop b`, and `spill()` runs before control leaves the loop (it skips counters nothing reads afterwards, `isCounterOnly`).
 - **`REGS(...)`** attribute on `AT` procedures: each param is moved into a named register (`A B C D E H L` for byte, `HL DE BC` for word/address) instead of a static slot. Return convention unchanged.
 
 Sema enforces register width matches param type; `REGS` without `AT` is a parse error; param count must equal regs count.

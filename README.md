@@ -189,7 +189,7 @@ Design choices worth calling out:
 - **No AST rewriting.** The semantic analyzer produces a side table (`symOf`, `typeOf`, `sigOf`, `scopeOf`, `global`) via `Map`s keyed by AST node identity. Codegen consults it. The AST itself stays a plain data tree, which keeps each stage focused and makes it cheap to add new analyses later.
 - **Static allocation model.** All variables — globals, locals, parameters — get a labeled `ds` / `db` / `dw` slot. No stack frames, no frame pointer. This matches PL/M-80's default (non-`REENTRANT`) semantics and produces very small binaries, at the cost of no recursion.
 - **Typed expression codegen.** Expressions evaluate into `A` when the target type is byte, `HL` when word/address. Constants and variables are used in place; other intermediates wait in `B`/`C` or on the 8080 stack. Conditions jump directly on CPU flags.
-- **Loop variables in registers.** An innermost loop keeps the variable that saves most in `C` or `BC`; its memory is updated when the loop ends. Variables declared `AT`, or whose address is taken, always stay in memory.
+- **Loop variables in registers.** A loop keeps the variable that saves most in `C` or `BC`, and an inner loop may borrow the register from an outer one. The variable's memory is updated when the loop ends, unless it is a counter that nothing uses outside its own loops. Variables declared `AT`, or whose address is taken, always stay in memory.
 - **Peephole pass.** Codegen emits instruction objects, not text, so a final pass can thread jumps, turn `call` + `ret` into `jmp`, and drop redundant loads.
 - **Strict TypeScript.** `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`. This catches a lot of would-be codegen bugs at compile time.
 

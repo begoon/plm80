@@ -21,7 +21,7 @@ const BENCHES: Bench[] = [
         check: (r) => expect(bytes(r, 0x76d0, 2340)).toEqual(Array.from({ length: 2340 }, (_, i) => i & 0xff)),
     },
     {
-        name: "sieve", cycles: 425_515, size: 1122,
+        name: "sieve", cycles: 418_485, size: 1119,
         source: `
             DECLARE F BYTE(1000); DECLARE (I, J) ADDRESS; DECLARE N ADDRESS AT (0E000H);
             N = 0;
@@ -36,7 +36,7 @@ const BENCHES: Bench[] = [
         check: (r) => expect(r.word(0xe000)).toBe(168),
     },
     {
-        name: "bubble", cycles: 119_634, size: 107,
+        name: "bubble", cycles: 118_983, size: 93,
         source: `
             DECLARE A BYTE(32) AT (0E000H); DECLARE (I, J, T) BYTE;
             DO I = 0 TO 31; A(I) = (I * 37 + 11) AND 0FFH; END;

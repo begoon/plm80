@@ -37,6 +37,9 @@ class Codegen {
     private readonly usage: Usage;
     private readonly shared: Set<string>;       // labels of AT variables
     private reg: RegVar | null = null;          // the variable now living in C or BC
+    private readonly loopRegs = new Map<Stmt, RegVar | null>();     // what each loop would choose by itself
+    private readonly counters = new Set<Decl>();    // of the DO loops being emitted
+    private nestedCycles = 0;       // cycles of inner loops beyond their first iteration
 
     constructor(
         private readonly program: Program,
@@ -387,7 +390,7 @@ class Codegen {
     }
 
     private emitIf(s: IfStmt): void {
-        if (!s.else && s.then.kind === "goto" && !this.reg?.dirty) {
+        if (!s.else && s.then.kind === "goto" && !(this.reg?.dirty && this.reg.needed)) {
             this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
             return;
         }
@@ -408,7 +411,7 @@ class Codegen {
         const always = this.fold(s.cond, "byte");
         if (always === 0) return;
         const usage = this.usage.loop([s.cond, s.body], this.currentScope());
-        this.emitLoop(usage, null, () => {
+        this.emitLoop({ stmt: s, usage, counter: null, emit: () => {
             const body = this.fresh("loop");
             const test = this.fresh("while");
             if (always === null) this.ins("jmp", test);
@@ -416,60 +419,93 @@ class Codegen {
             this.emitBody(s.body);
             this.label(test);
             this.condJump(s.cond, body, true);
-        });
+        } });
     }
 
-    /*  An innermost loop may keep one variable in C or BC.  Every scalar that
-        only the loop itself can reach is tried, and the version estimated to
-        be fastest wins; ties go to memory.  `counter` is set before the loop. */
-    private emitLoop(usage: LoopUsage, counter: Counter | null, loop: () => void): void {
-        const attempt = (reg: RegVar | null): number => {
-            const start = this.out.length;
-            const inReg = reg !== null && counter?.sym.kind !== "proc" && counter?.sym.kind !== "label" &&
-                counter?.sym.decl === reg.decl;
-            if (counter && !inReg) {
-                this.evalExpr(counter.from, counter.width);
-                this.ins(counter.width === "byte" ? "sta" : "shld", this.labels.ofSym(counter.sym));
-            }
-            if (reg) this.enterReg(reg, inReg ? counter!.from : null);
-            const top = this.out.length;
-            loop();
-            const bottom = this.out.length;
-            this.spill();
-            this.reg = null;
-            const price = (from: number, to: number) => cost(this.optimize(this.out.slice(from, to)));
-            const before = price(start, top), body = price(top, bottom), after = price(bottom, this.out.length);
-            const bytes = before.bytes + body.bytes + after.bytes;
-            return before.cycles + after.cycles + ASSUMED_ITERATIONS * body.cycles + bytes;
-        };
-        // Loops with loops inside them are written once: only their innermost parts compete.
-        const choices: (RegVar | null)[] = [null, ...usage.simple ? this.regChoices(usage) : []];
-        if (choices.length === 1) { attempt(null); return; }
+    /*  A loop may keep one variable in C or BC.  Every scalar that only the
+        loop itself can reach is tried, and the version estimated to be fastest
+        wins; ties go to memory.  If a loop around this one already holds a
+        variable there, the choice is between leaving it in place and moving it
+        to memory for as long as this loop runs.
+        `counter` is set before the loop starts.                              */
+    private emitLoop(loop: LoopCode): void {
+        const outer = this.reg;
+        // An enclosing loop is first tried without a register, so by the time
+        // there is an outer variable this loop has made its own choice.
+        const own = this.loopRegs.get(loop.stmt);
+        if (outer) {
+            this.cheapest(loop, own && own.decl !== outer.decl ? [outer, own] : [outer]);
+            return;
+        }
+        const choices = own !== undefined ? [own] : [null, ...loop.usage.labels ? [] : this.regChoices(loop.usage)];
+        this.loopRegs.set(loop.stmt, this.cheapest(loop, choices));
+    }
 
-        const { out, labelCounter, usedRuntime } = this;
-        let best = { price: Infinity, lines: out, labelCounter, usedRuntime };
+    // Emit the loop with the best of `choices`, which is returned.
+    private cheapest(loop: LoopCode, choices: (RegVar | null)[]): RegVar | null {
+        if (choices.length === 1) { this.emitLoopWith(choices[0]!, loop); return choices[0]!; }
+        const { out, labelCounter, usedRuntime, nestedCycles } = this;
+        const start = { out, labelCounter, usedRuntime, nestedCycles };
+        let best = { price: Infinity, reg: null as RegVar | null, state: start };
         for (const reg of choices) {
-            this.out = [];
-            this.labelCounter = labelCounter;
-            this.usedRuntime = new Set(usedRuntime);
-            const price = attempt(reg);
+            Object.assign(this, start, { out: [], usedRuntime: new Set(usedRuntime) });
+            const price = this.emitLoopWith(reg, loop);
             if (price < best.price) {
-                best = { price, lines: this.out, labelCounter: this.labelCounter, usedRuntime: this.usedRuntime };
+                const { out, labelCounter, usedRuntime, nestedCycles } = this;
+                best = { price, reg, state: { out, labelCounter, usedRuntime, nestedCycles } };
             }
         }
-        out.push(...best.lines);
-        this.out = out;
-        this.labelCounter = best.labelCounter;
-        this.usedRuntime = best.usedRuntime;
+        out.push(...best.state.out);
+        Object.assign(this, best.state, { out });
+        return best.reg;
+    }
+
+    // Emit the loop with `reg` in a register; returns its estimated price.
+    private emitLoopWith(reg: RegVar | null, { counter, usage, emit }: LoopCode): number {
+        const outer = this.reg, kept = outer !== null && reg === outer;
+        // An outer variable that has to make room waits on the stack, or in its
+        // own memory if this loop uses it or can be left half-way.
+        const evicted = outer !== null && !kept;
+        const onStack = evicted && !usage.exits && !usage.touched.has(outer.decl);
+        const start = this.out.length;
+        if (onStack) this.ins("push", "b");
+        else if (evicted) this.saveReg();
+
+        // The start value is still computed with the outer variable in place.
+        const inReg = reg !== null && counter !== null && counter.decl === reg.decl;
+        if (counter && !inReg) {
+            this.evalExpr(counter.from, counter.width);
+            this.ins(counter.width === "byte" ? "sta" : "shld", this.labels.ofDecl(counter.decl));
+        }
+        if (reg && (!kept || inReg)) this.enterReg(reg, inReg ? counter!.from : null);
+        this.reg = reg;
+
+        const top = this.out.length, nestedBefore = this.nestedCycles;
+        this.nestedCycles = 0;
+        emit();
+        const bottom = this.out.length;
+        if (!kept) {
+            this.spill();
+            this.reg = outer;
+            if (onStack) this.ins("pop", "b");
+            else if (outer) this.enterReg(outer, null);
+        }
+
+        const price = (from: number, to: number) => cost(this.optimize(this.out.slice(from, to)));
+        const before = price(start, top), body = price(top, bottom), after = price(bottom, this.out.length);
+        const inside = ASSUMED_ITERATIONS * (body.cycles + this.nestedCycles);
+        this.nestedCycles = nestedBefore + inside - body.cycles;
+        return before.cycles + after.cycles + inside + before.bytes + body.bytes + after.bytes;
     }
 
     private regChoices(usage: LoopUsage): RegVar[] {
         return [...usage.touched].flatMap((decl): RegVar[] => {
             if (!this.usage.isPrivate(decl) || usage.outside.has(decl)) return [];
             const { kind } = decl.type, dirty = usage.written.has(decl);
+            const needed = this.counters.has(decl) || !this.usage.isCounterOnly(decl);
             if (kind === "array" || kind === "struct") return [];
-            if (kind !== "byte") return [{ decl, width: "word", pair: true, dirty }];
-            return [false, true].map((pair) => ({ decl, width: "byte", pair, dirty }));
+            if (kind !== "byte") return [{ decl, width: "word", pair: true, dirty, needed }];
+            return [false, true].map((pair) => ({ decl, width: "byte", pair, dirty, needed }));
         });
     }
 
@@ -514,19 +550,22 @@ class Codegen {
         usage.touched.add(decl);
         usage.written.add(decl);
 
-        this.emitLoop(usage, { sym, from: s.from, width }, () => {
+        this.emitLoop({ stmt: s, usage, counter: { decl, from: s.from, width }, emit: () => {
             const body = this.fresh("iter");
             const test = this.fresh("itertest");
             const end = this.fresh("iterend");
             if (from === null || to === null || from > to) this.ins("jmp", test);
             this.label(body);
+            const nested = this.counters.has(decl);
+            this.counters.add(decl);
             this.emitBody(s.body);
+            if (!nested) this.counters.delete(decl);
             this.stepCounter(sym, width, step, s.step, wraps ? end : null);
             this.label(test);
             if (to === max) this.ins("jmp", body);
             else this.testCounter(sym, width, to, s.to, body);
             this.label(end);
-        });
+        } });
     }
 
     // Counter + step; jumps to `wrapped`, if given, when that overflows.
@@ -1393,6 +1432,9 @@ class Codegen {
 
     // Bring the variable's memory up to date before control leaves the loop.
     private spill(): void {
+        if (this.reg?.dirty && this.reg.needed) this.saveReg();
+    }
+    private saveReg(): void {
         if (!this.reg?.dirty) return;
         const label = this.labels.ofDecl(this.reg.decl);
         this.fromReg(this.reg.width);
@@ -1695,9 +1737,15 @@ type ShiftName = "SHR" | "SHL" | "ROR" | "ROL";
 const ASSUMED_ITERATIONS = 8;
 
 type Pair = "hl" | "de" | "bc";
-type Counter = { sym: Sym; from: Expr; width: Width };
+type LoopCode = {
+    stmt: Stmt;
+    usage: LoopUsage;
+    counter: { decl: Decl; from: Expr; width: Width } | null;
+    emit: () => void;
+};
 // A variable held in C, or in BC if `pair`; a byte in a pair has B = 0.
-type RegVar = { decl: Decl; width: Width; pair: boolean; dirty: boolean };
+// `dirty`: the loop writes it.  `needed`: its value matters after the loop.
+type RegVar = { decl: Decl; width: Width; pair: boolean; dirty: boolean; needed: boolean };
 type Place = { label: string; width: Width };
 // decl + offset + the sum of index * unit, all in bytes.
 type Location = { decl: Decl; width: Width; offset: number; terms: Term[] };
