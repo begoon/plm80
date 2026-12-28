@@ -20,6 +20,8 @@ export class Usage {
     private readonly usedIn = new Map<Decl, Scope>();
     private readonly outlives = new Set<Decl>();    // see isCounterOnly
     private readonly byProc = new Map<Proc, Set<Decl>>();
+    // Used both by interrupts and by the code they interrupt.
+    readonly shared = new Set<Decl>();
 
     constructor(program: Program, private readonly res: Resolution) {
         for (const node of nodes(program)) {
@@ -30,11 +32,25 @@ export class Usage {
         this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
         for (const [proc, scope] of res.scopeOf) this.findCounters(proc.body, scope);
         for (const [proc, scope] of res.scopeOf) this.byProc.set(proc, this.direct(proc.body, scope).touched);
+        this.findShared(program);
     }
 
-    // Only named accesses can reach it: not at a fixed address, not pointed at.
+    private findShared(program: Program): void {
+        if (this.res.inInterrupt.size === 0) return;
+        const used = (procs: Iterable<Proc>): Decl[] => [...procs].flatMap((p) => [...this.byProc.get(p)!]);
+        const inside = new Set(this.res.inInterrupt);
+        // An external routine may call back any procedure whose address is taken.
+        for (const p of this.byProc.keys()) if ([...inside].some((q) => this.callsBack(q, p))) inside.add(p);
+        const main = this.direct(program.items.filter((it) => it.kind !== "proc"), this.res.global).touched;
+        const outside = new Set([...main, ...used(this.res.outsideInterrupt)]);
+        for (const d of used(inside)) if (outside.has(d)) this.shared.add(d);
+    }
+
+    // Only named accesses can reach it, and nothing can change it behind the
+    // back of the code using it: not at a fixed address, not pointed at, not
+    // shared with an interrupt.
     isPrivate(d: Decl): boolean {
-        return d.at === undefined && d.based === undefined && !this.addressed.has(d);
+        return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d);
     }
 
     // Is it used only inside DO loops that count with it?  Then its value does

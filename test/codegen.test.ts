@@ -1,15 +1,15 @@
 import { asm } from "asm8080";
 import { expect, test } from "bun:test";
-import { CodegenError, generate } from "../src/codegen.ts";
+import { CodegenError, generate, type CodegenOptions } from "../src/codegen.ts";
 import { tokenize } from "../src/lexer.ts";
 import { parse } from "../src/parser.ts";
 import { preprocess } from "../src/preprocess.ts";
 import { analyze } from "../src/sema.ts";
 
-function compile(src: string): string {
+function compile(src: string, opts: CodegenOptions = {}): string {
     const ast = parse(preprocess(tokenize(src)));
     const res = analyze(ast);
-    return generate(ast, res);
+    return generate(ast, res, opts);
 }
 
 test("empty program yields valid asm with entry + halt", () => {
@@ -445,4 +445,20 @@ test("unused procedures are dropped, transitively", () => {
     expect(out).toMatch(/^used:/m);
     expect(out).toMatch(/^hook:/m);
     expect(out).not.toMatch(/dead|leaf/);
+});
+
+test("interrupt vectors go below, around or into the program", () => {
+    const src = `N: PROCEDURE INTERRUPT 1; END N; T: PROCEDURE INTERRUPT 7; END T; ;`;
+    const sections = (opts: CodegenOptions) => asm(compile(src, opts)).map((s) => s.start);
+    expect(sections({ origin: 0x100 })).toEqual([8, 0x38, 0x100]);
+    expect(sections({ origin: 0 })).toEqual([0, 8, 0x38, 0x3b]);
+    expect(sections({ origin: 0x10 })).toEqual([0x10, 8, 0x38, 0x3b]);
+    expect(sections({ origin: 0, vectors: false })).toEqual([0]);
+    expect(() => compile(src, { origin: 0x36 })).toThrow(CodegenError);
+});
+
+test("an interrupt procedure saves only the registers it uses", () => {
+    const out = compile(`DECLARE T ADDRESS; TICK: PROCEDURE INTERRUPT 7; T = T + 1; END TICK; ;`, {});
+    expect(out).toMatch(/tick:\n\s+push h\n[^]*\s+pop\s+h\n\s+ei\n\s+ret/);
+    expect(out).not.toMatch(/push (psw|b|d)/);
 });

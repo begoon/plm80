@@ -80,7 +80,7 @@ function simplifyJumps(input: Line[]): { code: Line[]; changed: boolean } {
         if (l.kind !== "op") { out.push(l); continue; }
 
         // Nothing falls through an unconditional transfer.
-        if (isOp(prev, "jmp", "ret", "pchl") && !isOp(l, "dw", "ds")) { changed = true; continue; }
+        if (isOp(prev, "jmp", "ret", "pchl") && !isOp(l, "dw", "ds", "org")) { changed = true; continue; }
 
         if (isJump(l)) {
             const target = finalTarget(l.args[0]!);

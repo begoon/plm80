@@ -35,6 +35,7 @@ export type Proc = {
     body: Item[];
     at?: number;
     regs?: ParamReg[];
+    interrupt?: number;     // 0..7: runs when this interrupt arrives
     pos: Pos;
 };
 
@@ -53,6 +54,7 @@ export type Stmt =
     | ReturnStmt
     | GotoStmt
     | LabelStmt
+    | CpuStmt
     | NullStmt;
 
 export type AssignStmt = { kind: "assign"; targets: LValue[]; value: Expr; pos: Pos };
@@ -73,6 +75,7 @@ export type CallStmt = { kind: "call"; name: string; args: Expr[]; pos: Pos };
 export type ReturnStmt = { kind: "return"; value?: Expr; pos: Pos };
 export type GotoStmt = { kind: "goto"; label: string; pos: Pos };
 export type LabelStmt = { kind: "label"; name: string; pos: Pos };
+export type CpuStmt = { kind: "cpu"; op: "enable" | "disable" | "halt"; pos: Pos };
 export type NullStmt = { kind: "null"; pos: Pos };
 
 export type LValue =

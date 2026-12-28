@@ -25,8 +25,8 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | --- | --- |
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
 | Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
-| Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s |
-| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO` |
+| Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;` |
+| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `ENABLE`, `DISABLE`, `HALT` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL` |
 | Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution |
 
@@ -34,7 +34,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- Nested procedures, `REENTRANT`, `INTERRUPT n`.
+- Nested procedures, `REENTRANT`.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
 - Built-ins: `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME`.
@@ -82,6 +82,7 @@ bunx rk86 --exit-halt foo.bin          # run on a Radio-86RK emulator
 | `-o <path>` | Output `.asm` path (default: input name with `.plm` replaced by `.asm`). |
 | `--org <hex>` | `org` address for the code section. Default `0100h`. Pass `0` for Radio-86RK. |
 | `--stack <hex>` | Emit `lxi sp, <hex>` as the first instruction. For rk86 pass `76CFh` (just below video memory). |
+| `--no-vectors` | Do not place jumps to `INTERRUPT` procedures at `8 * n`. |
 | `--tokens` | Dump the token stream and exit. |
 | `--ast` | Dump the AST as JSON and exit. |
 | `--check` | Parse + analyze only; exit 0 if clean, non-zero on error. Useful for editor linting. |
@@ -124,6 +125,25 @@ just serve-playground    # bundles docs/playground.js, serves docs/ on :8733
 ```
 
 `docs/examples.js` is the manifest shown in the `Example` dropdown — each entry's source text is fetched from `docs/examples/` on demand. `docs/conf.js` holds per-deployment overrides (for example, pointing `Run` at a same-origin emulator).
+
+---
+
+## Interrupts
+
+```plm
+DECLARE TICKS ADDRESS;
+TICK: PROCEDURE INTERRUPT 7;        /* runs when RST 7 arrives */
+    TICKS = TICKS + 1;
+END TICK;
+
+TICKS = 0;
+ENABLE;
+DO WHILE TICKS < 50; HALT; END;     /* sleep until the next interrupt */
+```
+
+The compiler places a jump to the procedure at address `8 * n`, saves the registers it uses, and enables interrupts again when it returns. `--no-vectors` leaves the jumps out, for systems where you install them yourself through `.TICK`. Start the program at its `--org` address, not at 0, unless `--org 0` is used.
+
+Interrupts are off again once the main program ends. The rules for what an interrupt procedure may call are in [`info/calling-convention.md`](info/calling-convention.md#interrupt-procedures).
 
 ---
 
@@ -259,13 +279,12 @@ Rough ordering, highest leverage first within each group.
 ### Language features
 
 1. **`REENTRANT` — stack frames, recursion.** Requires refactoring every storage-access site in codegen to route through a helper that switches between static-slot and SP-relative addressing. Naive "callee-saves" does not work for genuine recursion. Unblocks every program that recurses or needs re-entrant ISRs.
-2. **`INTERRUPT n` procs.** Register save/restore prologue plus `ei / ret`. Prerequisite for driving timer and keyboard ISRs on real hardware.
-3. **Nested procedures.** Shares frame-management machinery with `REENTRANT`; cheaper to land after that.
-4. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
-5. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-6. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
-7. **Remaining built-ins.** `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME` — each a small runtime helper once the above is in place.
-8. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
+2. **Nested procedures.** Shares frame-management machinery with `REENTRANT`; cheaper to land after that.
+3. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
+4. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
+5. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
+6. **Remaining built-ins.** `DEC`, `MOV`, `MOVE`, `LENGTH`, `LAST`, `SIZE`, `TIME` — each a small runtime helper once the above is in place.
+7. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 
 ### Tooling and quality
 

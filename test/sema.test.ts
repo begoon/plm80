@@ -194,3 +194,22 @@ test("sum.plm example analyzes cleanly", () => {
     expect(res.global.lookup("BUF")?.kind).toBe("var");
     expect(res.global.lookup("RESULT")?.kind).toBe("var");
 });
+
+test("procedures and interrupts must not disturb each other", () => {
+    const tick = (body: string) => `TICK: PROCEDURE INTERRUPT 7; ${body} END TICK;`;
+    const add = `DECLARE G BYTE; ADD: PROCEDURE (N); DECLARE N BYTE; G = G + N; END ADD;`;
+    expect(() => run(`${add} ${tick("CALL ADD(1);")} CALL ADD(2);`)).toThrow(/both inside and outside an interrupt/);
+    expect(() => run(`${add} ${tick("CALL ADD(1);")} G = 2;`)).not.toThrow();
+    // Without parameters or variables of its own it can be shared.
+    expect(() => run(`DECLARE G BYTE; INC: PROCEDURE; G = G + 1; END INC; ${tick("CALL INC;")} CALL INC;`)).not.toThrow();
+    // So can an external routine that takes its arguments in registers.
+    const rom = (regs: string) => `ROM: PROCEDURE (C) AT (0F809H) ${regs}; DECLARE C BYTE; END ROM; ${tick("CALL ROM(1);")} CALL ROM(2);`;
+    expect(() => run(rom("REGS (C)"))).not.toThrow();
+    expect(() => run(rom(""))).toThrow(/both inside and outside/);
+    // No main program: OTHER may be called from code we cannot see.
+    expect(() => run(`${add} OTHER: PROCEDURE; CALL ADD(2); END OTHER; ${tick("CALL ADD(1);")}`)).toThrow(/both inside and outside/);
+    expect(() => run(`${tick("")} CALL TICK;`)).toThrow(/cannot be called/);
+    expect(() => run(`${tick("")} T2: PROCEDURE INTERRUPT 7; END T2;`)).toThrow(/already has procedure 'TICK'/);
+    expect(() => run(tick("ENABLE;"))).toThrow(/ENABLE in 'TICK'/);
+    expect(() => run(`WAIT: PROCEDURE; HALT; END WAIT; ${tick("CALL WAIT;")}`)).toThrow(/HALT in 'WAIT'/);
+});

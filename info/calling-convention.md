@@ -73,10 +73,16 @@ The user supplies this shim; the compiler wires the call for them.
 
 ## `INTERRUPT` procedures
 
-Not yet supported. When added, they will save all registers on entry and restore them on exit (`push psw / h / d / b` + `pop` in reverse), and terminate with `ei / ret` or `ei / reti`.
+`NAME: PROCEDURE INTERRUPT n;` (`n` = 0 to 7) has no parameters and no result, and cannot be called. It saves the register pairs it uses, or all of them if it calls anything, and ends with `ei / ret`. A `jmp` to it goes at `8 * n` unless `--no-vectors` is given. If the vectors lie at or above `--org`, the program begins with a jump over them.
+
+- Variables used both inside and outside an interrupt are never kept in registers.
+- A procedure with parameters or variables of its own cannot run both inside and outside an interrupt; the compiler rejects it, because an interrupt could overwrite them in mid-call. One without any can be shared.
+- `ENABLE` and `HALT` are rejected in anything an interrupt runs, so interrupts do not nest.
+- Reading or writing a `BYTE` or `ADDRESS` variable is a single instruction. Anything longer, such as `X = X + 1` on an `ADDRESS` or updating several variables together, can be interrupted half-way: put it between `DISABLE` and `ENABLE`.
+- External `AT` routines may not expect to be interrupted and called again; the compiler cannot check that.
 
 ## Caveats / things to watch
 
 - **No recursion.** Parameters and locals are static slots, so a recursive call would overwrite the caller's frame. Sema rejects direct and mutual recursion. Lifting this requires a `REENTRANT` attribute and stack-allocated frames.
-- **Re-entry from interrupt.** Same hazard as above. If an interrupt handler might call into a procedure that's already on the call chain, expect corruption. Keep ISRs self-contained or declare their callees `REENTRANT` once we support it.
+- **Re-entry from interrupt.** Same hazard as above. The compiler rejects procedures where it could happen, except external ones.
 - **External callee clobbers our static slots.** The convention reserves `<proc>_<param>` slots for that procedure's params. A wild external routine that writes to arbitrary memory can still corrupt other variables — this is the user's problem, not ours.

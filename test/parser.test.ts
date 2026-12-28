@@ -134,3 +134,13 @@ test("malformed and oversized numbers are rejected", () => {
         expect(() => parse(tokenize(`X = ${n};`))).toThrow(ParseError);
     }
 });
+
+test("INTERRUPT procedures", () => {
+    const proc = (attrs: string) => parse(tokenize(`T: PROCEDURE ${attrs}; END T;`)).items[0];
+    expect(proc("INTERRUPT 7")).toMatchObject({ kind: "proc", interrupt: 7 });
+    expect(() => proc("INTERRUPT 8")).toThrow(ParseError);
+    expect(() => proc("INTERRUPT")).toThrow(ParseError);
+    expect(() => proc("(A) INTERRUPT 1")).toThrow(ParseError);
+    expect(() => proc("BYTE INTERRUPT 1")).toThrow(ParseError);
+    expect(() => proc("INTERRUPT 1 AT (100H)")).toThrow(ParseError);
+});

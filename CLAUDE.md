@@ -54,7 +54,7 @@ Sema enforces register width matches param type; `REGS` without `AT` is a parse 
 
 ## v0 subset
 
-**Supported:** `DECLARE` (scalar + `(n)` arrays for BYTE/WORD/ADDRESS, `INITIAL` with numbers or strings for byte arrays, multi-name `DECLARE (A, B, ...) TYPE;`, `AT (addr)`, `LITERALLY` via token-stream preprocess, `BASED ptr`, `STRUCTURE` and arrays of them, array size before or after the type), `PROCEDURE`/`END` (with params, return type, `AT`, `REGS`, and body `DECLARE`s for param types), assignment (single + multi-target, scalar + indexed LHS), `IF/THEN/ELSE`, `DO...END`, `DO WHILE`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL` with args, `RETURN` with value, labels + `GO TO` / `GOTO`, `.` address-of.
+**Supported:** `DECLARE` (scalar + `(n)` arrays for BYTE/WORD/ADDRESS, `INITIAL` with numbers or strings for byte arrays, multi-name `DECLARE (A, B, ...) TYPE;`, `AT (addr)`, `LITERALLY` via token-stream preprocess, `BASED ptr`, `STRUCTURE` and arrays of them, array size before or after the type), `PROCEDURE`/`END` (with params, return type, `AT`, `REGS`, and body `DECLARE`s for param types), assignment (single + multi-target, scalar + indexed LHS), `IF/THEN/ELSE`, `DO...END`, `DO WHILE`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL` with args, `RETURN` with value, labels + `GO TO` / `GOTO`, `.` address-of, `PROCEDURE INTERRUPT n`, `ENABLE`, `DISABLE`, `HALT`.
 
 Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
 
@@ -64,7 +64,7 @@ Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `
 
 `*` `/` `MOD` are supported for both BYTE and WORD via runtime helpers in `src/runtime.ts` (`rt_mul8`, `rt_div8`, `rt_mod8`, `rt_mul16`, `rt_div16`, `rt_mod16`). The codegen tracks which helpers are referenced and appends only those to the output, after the user procs and before the data section. Helpers follow the same ABI as user procs: byte ops take A=lhs, B=rhs and return result in A; word ops take HL=lhs, DE=rhs and return result in HL.
 
-**Rejected outright (for v0):** nested procedures, `REENTRANT` (so also recursion), `INTERRUPT`, nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
+**Rejected outright (for v0):** nested procedures, `REENTRANT` (so also recursion), nested `STRUCTURE`, passing a whole array as a value (must use `.NAME` for address-of), multi-register structured returns like monitor's `inpblock`.
 
 Adding a feature typically touches: lexer (if a new keyword), `ast.ts` (if a new node shape), parser, sema (resolution/typing), codegen (emission), and a test per stage.
 
@@ -107,6 +107,7 @@ When changing codegen, expect to update codegen.test.ts golden patterns. When ch
 ## Risky operations to watch
 
 - Recursion is rejected by sema (`rejectRecursion`), because params/locals are static slots. Lift it only together with `REENTRANT`.
+- Interrupts: `checkInterrupts` (sema) rejects procedures that could be re-entered; `Usage.shared` keeps variables used on both sides out of registers. The simulator can fire interrupts (`runPlm(src, max, { n, gap })`), and the fuzz test runs a quarter of its programs that way.
 - Monitor work cells (7600+) are shared with the ROM BIOS. Declaring overlapping `AT` variables is allowed but the user can clobber the monitor mid-call.
 - Top-of-stack at `76CFh` is just below video memory (`76D0h`). Deeper stacks eat into the monitor's own variables around `7640..76CE`. If you hit weird display issues, check stack depth.
 

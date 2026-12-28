@@ -2,16 +2,21 @@ import { asm } from "asm8080";
 import { compile } from "../src/compile.ts";
 
 /*  Minimal Intel 8080 simulator for tests: runs a program to HLT and
-    counts cycles.  No I/O, no interrupts; the auxiliary carry flag is not
-    modelled, so DAA is rejected.                                        */
+    counts cycles.  No I/O; the auxiliary carry flag is not modelled, so DAA is
+    rejected.  Interrupts can be made to arrive at a chosen rate, and must
+    leave every register and flag as it was.                                        */
 
 export type Run = {
     mem: Uint8Array;
     cycles: number;
     size: number;
+    interrupts: number;     // how many were taken
     byte(addr: number): number;
     word(addr: number): number;
 };
+
+// Interrupt `n` arrives `gap()` cycles after interrupts were last enabled.
+export type Interrupts = { n: number; gap(): number };
 
 const LOW_CYCLES = [
     4, 10, 7, 5, 5, 5, 7, 4, 4, 10, 7, 5, 5, 5, 7, 4,
@@ -23,11 +28,11 @@ const LOW_CYCLES = [
 const STACK = 0xf000;
 const H = 4, L = 5, M = 6, A = 7;
 
-export function runPlm(source: string, maxCycles = 5_000_000): Run {
-    return runAsm(compile(source, { origin: 0, stack: STACK }), maxCycles);
+export function runPlm(source: string, maxCycles = 5_000_000, interrupts?: Interrupts): Run {
+    return runAsm(compile(source, { origin: 0, stack: STACK }), maxCycles, interrupts);
 }
 
-export function runAsm(text: string, maxCycles = 5_000_000): Run {
+export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interrupts): Run {
     const mem = new Uint8Array(0x10000);
     let size = 0;
     for (const s of asm(text)) {
@@ -37,6 +42,7 @@ export function runAsm(text: string, maxCycles = 5_000_000): Run {
 
     const r = new Uint8Array(8); // B C D E H L - A
     let pc = 0, sp = 0, cycles = 0;
+    let enabled = false, due = Infinity, taken = 0;
     let cy = 0, zf = 0, sf = 0, pf = 0;
 
     const rb = (a: number): number => mem[a & 0xffff]!;
@@ -71,12 +77,16 @@ export function runAsm(text: string, maxCycles = 5_000_000): Run {
         flags(t);
         if (op !== 7) r[A] = t;
     };
+    const state = (): string => `b..a=${[...r].join(",")} sp=${sp} cy=${cy} z=${zf} s=${sf} p=${pf}`;
+    let interrupted: { sp: number; state: string } | null = null;
     const cond = (c: number): boolean => {
         const f = [zf, cy, pf, sf][c >> 1]!;
         return (c & 1) === f;
     };
 
     while (cycles < maxCycles) {
+        // EI takes effect after the instruction that follows it.
+        const canInterrupt = enabled;
         const at = pc;
         const op = imm8();
         const d = (op >> 3) & 7, s = op & 7, rp = (op >> 4) & 3;
@@ -85,9 +95,13 @@ export function runAsm(text: string, maxCycles = 5_000_000): Run {
         };
         if (op === 0x76) {
             cycles += 7;
-            return { mem, cycles, size, byte: rb, word: rw };
-        }
-        if (op < 0x40) {
+            if (!enabled || !interrupts) return { mem, cycles, size, interrupts: taken, byte: rb, word: rw };
+            cycles = Math.max(cycles, due);
+        } else if (op === 0xf3 || op === 0xfb) {
+            cycles += 4;
+            enabled = op === 0xfb;
+            due = enabled && interrupts ? cycles + interrupts.gap() : Infinity;
+        } else if (op < 0x40) {
             cycles += LOW_CYCLES[op]!;
             const lo = op & 15;
             if (lo === 1) setPair(rp, imm16());
@@ -157,6 +171,18 @@ export function runAsm(text: string, maxCycles = 5_000_000): Run {
                 case 0xe3: { cycles += 18; const t = rw(sp); ww(sp, hl()); setPair(2, t); break; }
                 default: bad();
             }
+        }
+        if (interrupted && sp === interrupted.sp) {
+            if (state() !== interrupted.state) throw new Error(`sim: interrupt changed ${interrupted.state} to ${state()}`);
+            interrupted = null;
+        }
+        if (canInterrupt && enabled && interrupts && cycles >= due) {
+            enabled = false;
+            taken++;
+            cycles += 11;
+            interrupted = { sp, state: state() };
+            push(pc);
+            pc = 8 * interrupts.n;
         }
     }
     throw new Error(`sim: no HLT within ${maxCycles} cycles`);

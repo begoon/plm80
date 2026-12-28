@@ -428,3 +428,72 @@ describe("loop variables in registers", () => {
         expect(asm).toMatch(/inr\s+m/);
     });
 });
+
+describe("interrupts", () => {
+    const every = (cycles: number, n = 7) => ({ n, gap: () => cycles });
+    const TICK = `DECLARE TICKS ADDRESS; TICK: PROCEDURE INTERRUPT 7; TICKS = TICKS + 1; END TICK; `;
+
+    test("a program waits for ticks with HALT or by polling", () => {
+        for (const wait of ["HALT;", ""]) {
+            const r = runPlm(`${VARS} ${TICK} TICKS = 0; ENABLE; DO WHILE TICKS < 300; ${wait} END; DISABLE; R = TICKS;`,
+                5_000_000, every(500));
+            expect(r.word(R)).toBe(300);
+            expect(r.interrupts).toBe(300);
+        }
+    });
+    test("nothing arrives before ENABLE or after DISABLE", () => {
+        const r = runPlm(`${VARS} ${TICK} TICKS = 0; ENABLE; DISABLE; DO X = 0 TO 200; END; R = TICKS;`, 5_000_000, every(1));
+        expect(r.interrupts).toBeLessThanOrEqual(1);
+        expect(runPlm(`${VARS} ${TICK} DO X = 0 TO 200; END;`, 5_000_000, every(1)).interrupts).toBe(0);
+    });
+    test("a loop sees variables the interrupt changes, directly or through procedures", () => {
+        const r = runPlm(`${VARS}
+            BUMP: PROCEDURE; Y = Y + 1; END BUMP;
+            TICK: PROCEDURE INTERRUPT 2; CALL BUMP; END TICK;
+            Y = 0; W = 0; ENABLE;
+            DO WHILE Y < 50; W = W + Y + Y + Y; END; DISABLE; Q = Y;`, 5_000_000, every(400, 2));
+        expect(r.byte(Q)).toBe(50);
+    });
+    test("a loop counter shared with an interrupt can be moved by it", () => {
+        const r = runPlm(`${VARS} SKIP: PROCEDURE INTERRUPT 7; X = 200; END SKIP;
+            W = 0; ENABLE; DO X = 0 TO 100; W = W + 1; END; DISABLE; R = W;`, 5_000_000, every(1000));
+        expect(r.word(R)).toBeLessThan(40);
+    });
+    test("whatever a handler does, registers and flags survive", () => {
+        const handlers = [
+            "HB = HA(0);", "HB = HB + 1;", "HW = HW + 1;", "HW = 1234;", "HB = HB * 5;", "HB = HB * HA(1);", "HW = HW / 10;",
+            "HW = HT(HB AND 3);", "HT(1) = HW;", "HB = SHR(HB, HA(2));", "HW = HW + HT(2);", "HB = (HA(0) + 1) XOR (HA(1) - HB);",
+            "DO HB = 0 TO 3; HA(HB) = 7; END;", "DO HW = 1 TO 3; HT(HW) = HW; END;", "DO CASE HB AND 1; HB = 3; HB = 4; END;",
+            "CALL OWN;", "DO HB = 0 TO 3; K = K + HB; END;", "IF HB > 3 THEN HB = 0; ELSE HB = HB + 1;", "HA(0), HB = HA(1);",
+        ];
+        for (const body of handlers) {
+            const r = runPlm(`${VARS} DECLARE (HB, K) BYTE; DECLARE HW ADDRESS; DECLARE HA BYTE(4); DECLARE HT ADDRESS(4);
+                OWN: PROCEDURE; DO K = 0 TO 2; HW = HW + K; END; END OWN;
+                H: PROCEDURE INTERRUPT 7; ${body} END H;
+                W = 0; ENABLE; DO X = 1 TO 200; W = W + X * 3; IF W > 60000 THEN W = W / 7; END; DISABLE; R = W;`,
+                5_000_000, every(37));
+            expect([body, r.word(R), r.interrupts > 50]).toEqual([body, 60300 / 7 | 0, true]);
+        }
+    });
+    test("a procedure's loop sees variables the interrupt changes", () => {
+        const r = runPlm(`${VARS} ${TICK}
+            WAIT: PROCEDURE; W, TICKS = 0; ENABLE; DO WHILE TICKS < 20; W = W + TICKS + TICKS + TICKS; END; DISABLE; R = TICKS; END WAIT;
+            CALL WAIT;`, 5_000_000, every(500));
+        expect(r.word(R)).toBe(20);
+    });
+    test("an interrupt may reach a variable through an external routine", () => {
+        const loop = (hook: string): string => compile(`${VARS}
+            HOOK: PROCEDURE; ${hook} = 1; END HOOK;
+            ROM: PROCEDURE (F) AT (0F800H) REGS (HL); DECLARE F ADDRESS; END ROM;
+            H: PROCEDURE INTERRUPT 7; CALL ROM(R); END H;
+            R = .HOOK; ENABLE; DO X = 0 TO 9; V = V + X; W = W + X; END;`);
+        expect(loop("Y")).toMatch(/inr\s+c/);
+        expect(loop("X")).not.toMatch(/inr\s+c/);
+    });
+    test("RETURN in the middle restores the registers", () => {
+        const r = runPlm(`${VARS} DECLARE N BYTE;
+            KEY: PROCEDURE INTERRUPT 1; N = N + 1; IF N < 100 THEN RETURN; N = N / 3; END KEY;
+            N = 0; W = 0; ENABLE; DO V = 1 TO 1000; W = W + V; END; DISABLE; R = W;`, 5_000_000, every(60, 1));
+        expect(r.word(R)).toBe(500500 & 0xffff);
+    });
+});

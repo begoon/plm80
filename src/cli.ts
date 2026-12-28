@@ -4,10 +4,10 @@ import { tokenize } from "./lexer.ts";
 import { preprocess } from "./preprocess.ts";
 import { parse, ParseError } from "./parser.ts";
 import { analyze, SemaError } from "./sema.ts";
-import { generate, CodegenError } from "./codegen.ts";
+import { generate, CodegenError, type CodegenOptions } from "./codegen.ts";
 
 function usage(): never {
-    console.error("usage: plm80 <input.plm> [-o <out.asm>] [--tokens] [--ast] [--check] [--org <hex>] [--stack <hex>]");
+    console.error("usage: plm80 <input.plm> [-o <out.asm>] [--tokens] [--ast] [--check] [--org <hex>] [--stack <hex>] [--no-vectors]");
     process.exit(2);
 }
 
@@ -26,6 +26,7 @@ let dumpAst = false;
 let checkOnly = false;
 let origin: number | undefined;
 let stack: number | undefined;
+let vectors = true;
 
 for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -35,6 +36,7 @@ for (let i = 0; i < argv.length; i++) {
     else if (a === "--check") { checkOnly = true; }
     else if (a === "--org") { const v = argv[++i]; if (!v) usage(); origin = parseAddr(v); }
     else if (a === "--stack") { const v = argv[++i]; if (!v) usage(); stack = parseAddr(v); }
+    else if (a === "--no-vectors") { vectors = false; }
     else if (a.startsWith("-")) { console.error(`unknown flag: ${a}`); usage(); }
     else { input = a; }
 }
@@ -59,7 +61,7 @@ try {
     }
     const res = analyze(ast);
     if (checkOnly) { process.exit(0); }
-    const cgOpts: { origin?: number; stack?: number } = {};
+    const cgOpts: CodegenOptions = { vectors };
     if (origin !== undefined) cgOpts.origin = origin;
     if (stack !== undefined) cgOpts.stack = stack;
     const asm = generate(ast, res, cgOpts);

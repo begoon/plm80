@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
+    AssignStmt, CpuStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
     Program, Stmt,
 } from "./ast.ts";
 
@@ -55,6 +55,10 @@ export type Resolution = {
     baseOf: Map<Decl, Sym>;
     // Procedures whose address is taken; they may be called from anywhere.
     addressTaken: Set<Proc>;
+    // Procedures that may run inside an interrupt, and those that may run
+    // outside; some are in both.
+    inInterrupt: Set<Proc>;
+    outsideInterrupt: Set<Proc>;
 };
 
 export class SemaError extends Error {
@@ -72,6 +76,8 @@ export function analyze(program: Program): Resolution {
         sigOf: new Map(),
         calls: new Map(),
         addressTaken: new Set(),
+        inInterrupt: new Set(),
+        outsideInterrupt: new Set(),
         baseOf: new Map(),
         memberOf: new Map(),
     };
@@ -82,6 +88,8 @@ export function analyze(program: Program): Resolution {
 
 class Analyzer {
     private caller: Proc | null = null;
+    // ENABLE and HALT statements, by the procedure they are in.
+    private readonly enabling = new Map<Proc | null, CpuStmt>();
 
     constructor(private readonly res: Resolution) {}
 
@@ -89,9 +97,56 @@ class Analyzer {
         this.hoistDecls(p.items, this.res.global, "global");
         for (const item of p.items) this.walkItem(item, this.res.global);
         this.rejectRecursion();
+        this.checkInterrupts(p);
+    }
+
+    // An interrupt can arrive in the middle of any procedure, and variables
+    // are static, so what runs inside one must not disturb what it interrupts.
+    private checkInterrupts(p: Program): void {
+        const procs = p.items.filter((it) => it.kind === "proc");
+        const reach = (into: Set<Proc>, roots: Iterable<Proc>): void => {
+            for (const root of roots) for (const q of procs) if (canReach(this.res, root, q)) into.add(q);
+        };
+        const { inInterrupt, outsideInterrupt } = this.res;
+        const byNumber = new Map<number, Proc>();
+        for (const proc of procs) {
+            if (proc.interrupt === undefined) continue;
+            const other = byNumber.get(proc.interrupt);
+            if (other) throw new SemaError(`interrupt ${proc.interrupt} already has procedure '${other.name}'`, proc.pos);
+            byNumber.set(proc.interrupt, proc);
+        }
+        reach(inInterrupt, byNumber.values());
+        reach(outsideInterrupt, this.res.calls.get(null)?.keys() ?? []);
+        reach(outsideInterrupt, [...this.res.addressTaken].filter((q) => q.interrupt === undefined));
+        // In a file without a main program anything may be called from elsewhere.
+        if (!p.items.some((it) => it.kind !== "decl" && it.kind !== "proc")) {
+            reach(outsideInterrupt, procs.filter((q) => !inInterrupt.has(q)));
+        }
+
+        for (const proc of inInterrupt) {
+            const enabling = this.enabling.get(proc);
+            if (enabling) {
+                throw new SemaError(
+                    `${enabling.op.toUpperCase()} in '${proc.name}' would let an interrupt interrupt itself; ` +
+                    `interrupts are enabled again when the INTERRUPT procedure returns`,
+                    enabling.pos,
+                );
+            }
+            const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+            if (own && outsideInterrupt.has(proc)) {
+                throw new SemaError(
+                    `procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` +
+                    `its parameters and variables in mid-call; use a separate copy for the interrupt`,
+                    proc.pos,
+                );
+            }
+        }
     }
 
     private recordCall(callee: Proc, pos: Pos): void {
+        if (callee.interrupt !== undefined) {
+            throw new SemaError(`'${callee.name}' is an INTERRUPT procedure and cannot be called`, pos);
+        }
         let edges = this.res.calls.get(this.caller);
         if (!edges) this.res.calls.set(this.caller, edges = new Map());
         if (!edges.has(callee)) edges.set(callee, pos);
@@ -263,6 +318,9 @@ class Analyzer {
     private walkStmt(s: Stmt, scope: Scope, enclosingProc: Proc | null): void {
         switch (s.kind) {
             case "null": case "label": return;
+            case "cpu":
+                if (s.op !== "disable" && !this.enabling.has(enclosingProc)) this.enabling.set(enclosingProc, s);
+                return;
             case "assign":
                 this.checkAssign(s, scope);
                 return;

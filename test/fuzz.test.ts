@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { runPlm } from "./sim.ts";
+import { runPlm, type Interrupts } from "./sim.ts";
 
 /*  Differential test: random expressions are compiled and executed, then
     compared with a direct evaluation of the language rules.
@@ -200,6 +200,18 @@ function isSafe(e: Node): boolean {
 /*  Whole programs: statements run on the simulator and on this
     interpreter, then every variable is compared.                       */
 
+// Uses every register, a helper routine, a loop and a procedure of its own.
+const HANDLER = `
+    DECLARE TAKEN ADDRESS AT (0E100H); DECLARE (HB, HC) BYTE; DECLARE (HW, HX) ADDRESS; DECLARE HA(4) ADDRESS;
+    MIX: PROCEDURE (P, Q) ADDRESS; DECLARE (P, Q) ADDRESS; RETURN P * 3 + Q; END MIX;
+    HANDLER: PROCEDURE INTERRUPT 7;
+        TAKEN = TAKEN + 1;
+        IF TAKEN AND 1 THEN RETURN;
+        DO HB = 0 TO 2; HA(HB) = MIX(HW, HA(HB + 1)); HC = HC + HB; END;
+        HW = HW / 7 + HC; HX = HX XOR HW;
+    END HANDLER;
+    TAKEN = 0; ENABLE;`;
+
 let labels = 0;     // for unique GOTO targets
 let readAfter = true;       // whether this program looks at counters after their loops
 const running: { name: string; now(): number }[] = [];      // counters of the enclosing loops
@@ -362,13 +374,24 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         checked++;
         const want = [BYTES.X, BYTES.Y, BYTES.Z, WORDS.U, WORDS.V, WORDS.W, ...BA, ...WA,
             ...ST.flatMap((s) => [s.B, s.W & 255, s.W >> 8, ...s.N])];
-        let got: unknown;
-        try {
-            const r = runPlm(src, 50_000_000);
+        // Some programs also run while interrupts keep arriving, which must not
+        // change what they compute.
+        const gap = 1 + rand(120), interrupted = rand(4) === 0;
+        const outcome = (source: string, interrupts?: Interrupts): unknown => {
+            const r = runPlm(source, 50_000_000, interrupts);
             const words = (at: number, k: number): number[] => Array.from({ length: k }, (_, i) => r.word(at + 2 * i));
-            got = [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8), ...r.mem.subarray(0xe040, 0xe058)];
-        } catch (err) { got = String(err); }
-        expect([`program ${n}:\n${text}`, got]).toEqual([`program ${n}:\n${text}`, want]);
+            if (interrupts) expect([where, r.word(0xe100)]).toEqual([where, r.interrupts]);
+            return [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8), ...r.mem.subarray(0xe040, 0xe058)];
+        };
+        const where = `program ${n}:\n${text}`;
+        const attempt = (source: string, interrupts?: Interrupts): unknown => {
+            try { return outcome(source, interrupts); } catch (err) { return String(err); }
+        };
+        expect([where, attempt(src)]).toEqual([where, want]);
+        if (interrupted) {
+            const under = attempt(HANDLER + src, { n: 7, gap: () => gap + rand(20) });
+            expect([`${where}\nwith interrupts`, under]).toEqual([`${where}\nwith interrupts`, want]);
+        }
     }
     expect(checked).toBeGreaterThan(CASES / 3);
 }, 120_000);

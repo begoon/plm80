@@ -99,8 +99,17 @@ class Parser {
         else if (this.isKw("ADDRESS")) { this.eatKw("ADDRESS"); returnType = "address"; }
         let at: number | undefined;
         let regs: import("./ast.ts").ParamReg[] | undefined;
-        while (this.isKw("AT") || this.isKw("REGS")) {
-            if (this.isKw("AT")) {
+        let interrupt: number | undefined;
+        while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT")) {
+            if (this.isKw("INTERRUPT")) {
+                const kw = this.eatKw("INTERRUPT");
+                if (interrupt !== undefined) throw new ParseError(`duplicate INTERRUPT`, kw.pos);
+                const t = this.at();
+                if (t.kind !== "number") throw new ParseError(`expected an interrupt number, 0 to 7`, t.pos);
+                this.i++;
+                interrupt = this.numValue(t);
+                if (interrupt > 7) throw new ParseError(`interrupt number must be 0 to 7, got ${interrupt}`, t.pos);
+            } else if (this.isKw("AT")) {
                 if (at !== undefined) throw new ParseError(`duplicate AT`, this.at().pos);
                 this.eatKw("AT");
                 at = this.parseAtAddress();
@@ -144,6 +153,9 @@ class Parser {
                 nameTok.pos,
             );
         }
+        if (interrupt !== undefined && (params.length > 0 || returnType || at !== undefined)) {
+            throw new ParseError(`INTERRUPT procedure ${nameTok.text} cannot have parameters, a type, AT or REGS`, nameTok.pos);
+        }
         const proc: Proc = {
             kind: "proc",
             name: nameTok.text,
@@ -154,6 +166,7 @@ class Parser {
         if (returnType) proc.returnType = returnType;
         if (at !== undefined) proc.at = at;
         if (regs !== undefined) proc.regs = regs;
+        if (interrupt !== undefined) proc.interrupt = interrupt;
         return proc;
     }
 
@@ -335,6 +348,12 @@ class Parser {
         if (this.isKw("CALL")) return this.callStmt();
         if (this.isKw("RETURN")) return this.returnStmt();
         if (this.isKw("GO") || this.isKw("GOTO")) return this.gotoStmt();
+        for (const [kw, op] of [["ENABLE", "enable"], ["DISABLE", "disable"], ["HALT", "halt"]] as const) {
+            if (!this.isKw(kw)) continue;
+            this.eatKw(kw);
+            this.eatPunct(";");
+            return { kind: "cpu", op, pos: t.pos };
+        }
         if (this.isPunct(";")) { this.i++; return { kind: "null", pos: t.pos }; }
 
         return this.assignStmt();
