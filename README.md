@@ -26,8 +26,8 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
 | Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `AT (addr)` for absolute placement, `DECLARE name BASED ptr TYPE` for access through a pointer |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;` |
-| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)` |
-| Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal |
+| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
+| Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `INPUT(port)` |
 | Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution |
 
 ### Not yet implemented
@@ -37,7 +37,7 @@ These either raise a `CodegenError` with a clear message, or are rejected at par
 - Nested procedures, `REENTRANT`.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
-- Built-ins: `INPUT`, `OUTPUT`, `DOUBLE`, `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `MEMORY`, `STACKPTR`, and `PLUS` / `MINUS`.
+- Built-ins: `DOUBLE`, `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `MEMORY`, `STACKPTR`, and `PLUS` / `MINUS`.
 
 ---
 
@@ -137,6 +137,8 @@ just serve-playground    # bundles docs/playground.js, serves docs/ on :8733
 | `DEC(A + B)` | Adds two bytes that each hold two decimal digits. A carry out of the top digit is lost. |
 | `CALL MOVE(count, .from, .to)` | Copies `count` bytes, lowest address first. If the areas overlap, move only to lower addresses. |
 | `CALL TIME(n)` | Waits `n` × 202 clock cycles: 100 µs a unit at 2 MHz, longer on slower machines. |
+| `INPUT(n)` | Reads I/O port `n`, a constant from 0 to 255. Never skipped, even where `AND` / `OR` could stop early. |
+| `OUTPUT(n) = value;` | Writes a byte to I/O port `n`, also a constant. |
 
 The names are not reserved: if a program declares its own `MOVE` or `SIZE`, that one is used.
 
@@ -297,7 +299,7 @@ Rough ordering, highest leverage first within each group.
 3. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
 4. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
 5. **String expressions.** Currently refused outside `INITIAL`. Expose them as `(address, length)` so they flow through expression codegen and into `CALL` arguments.
-6. **Remaining built-ins.** `INPUT(n)` / `OUTPUT(n)` for I/O ports, `DOUBLE`, shifts through carry and the CPU flags.
+6. **Remaining built-ins.** `DOUBLE`, shifts through carry and the CPU flags.
 7. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
 
 ### Tooling and quality

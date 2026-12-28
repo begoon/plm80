@@ -186,7 +186,8 @@ function dropLoads(code: Line[], isVolatile: (label: string) => boolean): Line[]
             case "mov": case "inr": case "dcr": case "inx": case "dcx": return written(x);
             case "dad": case "xchg": return written("h");
             case "pop": return written(x === "psw" ? "a" : x);
-            case "push": case "cmp": case "cpi": case "jz": case "jnz": case "jc": case "jnc":
+            case "in": return written("a");
+            case "out": case "push": case "cmp": case "cpi": case "jz": case "jnz": case "jc": case "jnc":
             case "rz": case "rnz": case "rc": case "rnc": return true;
         }
         if ((l.op === "ora" || l.op === "ana") && x === "a") return true;

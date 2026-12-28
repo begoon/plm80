@@ -37,10 +37,10 @@ export function parseAsm(source: string): Line[] {
 
 const CYCLES: Record<string, number> = {
     lxi: 10, lda: 13, sta: 13, lhld: 16, shld: 16, inx: 5, dcx: 5, dad: 10, xchg: 4, push: 11, pop: 10,
-    jmp: 10, jz: 10, jnz: 10, jc: 10, jnc: 10, call: 17, ret: 10, rz: 8, rnz: 8, rc: 8, rnc: 8, pchl: 5,
+    jmp: 10, jz: 10, jnz: 10, jc: 10, jnc: 10, call: 17, ret: 10, rz: 8, rnz: 8, rc: 8, rnc: 8, pchl: 5, in: 10, out: 10,
 };
 const LONG = new Set(["lxi", "lda", "sta", "lhld", "shld", "jmp", "jz", "jnz", "jc", "jnc", "call"]);
-const IMMEDIATE = new Set(["mvi", "adi", "aci", "sui", "sbi", "ani", "ori", "xri", "cpi"]);
+const IMMEDIATE = new Set(["mvi", "adi", "aci", "sui", "sbi", "ani", "ori", "xri", "cpi", "in", "out"]);
 
 // Time and space of straight-line code; conditional returns count as half taken.
 export function cost(lines: Line[]): { cycles: number; bytes: number } {

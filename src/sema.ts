@@ -59,14 +59,14 @@ export type Resolution = {
     // outside; some are in both.
     inInterrupt: Set<Proc>;
     outsideInterrupt: Set<Proc>;
-    // Uses of the predeclared procedures DEC, MOVE and TIME.
-    predeclared: Map<Expr | CallStmt, Predeclared>;
+    // Uses of the predeclared DEC, INPUT, MOVE, OUTPUT and TIME.
+    predeclared: Map<Expr | LValue | CallStmt, Predeclared>;
     // Values of LENGTH, LAST and SIZE.
     constOf: Map<Expr, number>;
 };
 
 // These names are not reserved: a program may declare its own instead.
-export type Predeclared = "DEC" | "MOVE" | "TIME";
+export type Predeclared = "DEC" | "INPUT" | "MOVE" | "OUTPUT" | "TIME";
 const PREDECLARED_CALLS = new Map<string, { name: Predeclared; args: number }>([
     ["MOVE", { name: "MOVE", args: 3 }], ["TIME", { name: "TIME", args: 1 }],
 ]);
@@ -422,6 +422,11 @@ class Analyzer {
     private checkAssign(s: AssignStmt, scope: Scope): void {
         for (const t of s.targets) {
             const sym = scope.lookup(t.name);
+            if (!sym && t.name === "OUTPUT" && t.kind === "index") {
+                this.typeExpr(t.index, scope);
+                this.res.predeclared.set(t, "OUTPUT");
+                continue;
+            }
             if (!sym) throw new SemaError(`undefined variable '${t.name}'`, t.pos);
             if (sym.kind === "proc") throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
             if (sym.kind === "label") throw new SemaError(`cannot assign to label '${t.name}'`, t.pos);
@@ -472,14 +477,14 @@ class Analyzer {
         }
     }
 
-    // DEC(sum), LENGTH(array), LAST(array) and SIZE(variable).
+    // DEC(sum), INPUT(port), LENGTH(array), LAST(array) and SIZE(variable).
     private predeclaredFunction(e: Extract<Expr, { kind: "call" }>, scope: Scope): ResolvedType | null {
-        if (!["DEC", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
+        if (!["DEC", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
         this.checkArgCount(e, 1);
         const arg = e.args[0]!;
-        if (e.name === "DEC") {
+        if (e.name === "DEC" || e.name === "INPUT") {
             this.typeExpr(arg, scope);
-            this.res.predeclared.set(e, "DEC");
+            this.res.predeclared.set(e, e.name);
             return { kind: "byte" };
         }
         const { count, unit } = this.extent(arg, scope);

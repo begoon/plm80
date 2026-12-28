@@ -2,7 +2,8 @@ import { asm } from "asm8080";
 import { compile } from "../src/compile.ts";
 
 /*  Minimal Intel 8080 simulator for tests: runs a program to HLT and
-    counts cycles.  No I/O.  Interrupts can be made to arrive at a chosen rate, and must
+    counts cycles.  Port reads come from
+    `input`, and port writes are recorded.  Interrupts can be made to arrive at a chosen rate, and must
     leave every register and flag as it was.                                        */
 
 export type Run = {
@@ -10,9 +11,12 @@ export type Run = {
     cycles: number;
     size: number;
     interrupts: number;     // how many were taken
+    io: string[];           // port accesses in order: "in 1", "out 2 = 3"
     byte(addr: number): number;
     word(addr: number): number;
 };
+
+export type Input = (port: number) => number;
 
 // Interrupt `n` arrives `gap()` cycles after interrupts were last enabled.
 export type Interrupts = { n: number; gap(): number };
@@ -27,11 +31,12 @@ const LOW_CYCLES = [
 const STACK = 0xf000;
 const H = 4, L = 5, M = 6, A = 7;
 
-export function runPlm(source: string, maxCycles = 5_000_000, interrupts?: Interrupts): Run {
-    return runAsm(compile(source, { origin: 0, stack: STACK }), maxCycles, interrupts);
+export function runPlm(source: string, maxCycles = 5_000_000, interrupts?: Interrupts, input?: Input): Run {
+    return runAsm(compile(source, { origin: 0, stack: STACK }), maxCycles, interrupts, input);
 }
 
-export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interrupts): Run {
+export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interrupts, input: Input = () => 0xff): Run {
+    const io: string[] = [];
     const mem = new Uint8Array(0x10000);
     let size = 0;
     for (const s of asm(text)) {
@@ -98,7 +103,7 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
         };
         if (op === 0x76) {
             cycles += 7;
-            if (!enabled || !interrupts) return { mem, cycles, size, interrupts: taken, byte: rb, word: rw };
+            if (!enabled || !interrupts) return { mem, cycles, size, interrupts: taken, io, byte: rb, word: rw };
             cycles = Math.max(cycles, due);
         } else if (op === 0xf3 || op === 0xfb) {
             cycles += 4;
@@ -172,6 +177,8 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
             } else setPair(rp, v);
         } else {
             switch (op) {
+                case 0xd3: { cycles += 10; io.push(`out ${imm8()} = ${r[A]}`); break; }
+                case 0xdb: { cycles += 10; const n = imm8(); io.push(`in ${n}`); r[A] = input(n); break; }
                 case 0xc3: cycles += 10; pc = imm16(); break;
                 case 0xcd: { cycles += 17; const t = imm16(); push(pc); pc = t; break; }
                 case 0xc9: cycles += 10; pc = pop(); break;

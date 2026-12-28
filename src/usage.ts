@@ -5,7 +5,7 @@ import { canReach, type Resolution, type Scope, type Sym } from "./sema.ts";
     through the procedures it calls.  Codegen asks this before it keeps a
     variable in a register for the length of a loop.                     */
 
-type Node = { kind: string };
+export type Node = { kind: string };
 
 export type LoopUsage = {
     labels: boolean;        // has labels, so it could be entered by a jump
@@ -138,7 +138,7 @@ export class Usage {
 }
 
 // Every tree node under `x`, itself included.
-function* nodes(x: unknown): Generator<Node> {
+export function* nodes(x: unknown): Generator<Node> {
     if (typeof x !== "object" || x === null) return;
     if (!Array.isArray(x) && typeof (x as Stmt).kind === "string") yield x as Node;
     for (const [key, value] of Object.entries(x)) if (key !== "pos") yield* nodes(value);

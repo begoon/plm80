@@ -33,6 +33,8 @@ const ST_INIT = (): string => ST.map((s) => [s.B, s.W, ...s.N].join(", ")).join(
 const ST_DECL = `
         DECLARE PTR ADDRESS; DECLARE PST BASED PTR (4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE);`;
 
+const portValue = (n: number): number => (n * 167 + 13) & 0xff;
+
 // What ADD and DAA make of two bytes.
 function decimalSum(x: number, y: number): number {
     let sum = x + y;
@@ -66,6 +68,10 @@ function gen(rand: (n: number) => number, depth: number): Node {
     const kind = rand(14);
     if (kind === 0) return leaf();
     if (kind === 13) {
+        if (rand(4) === 0) {
+            const n = rand(256);
+            return { text: `INPUT(${n})`, width: 8, eval: () => portValue(n) };
+        }
         if (rand(3) === 0) {
             const [text, value] = pick([
                 ["LENGTH(BA)", 8], ["LAST(WA)", 7], ["SIZE(WA)", 16], ["SIZE(ST)", 24], ["LENGTH(PST.N)", 3], ["SIZE(U)", 2],
@@ -189,7 +195,7 @@ test(`${CASES} random expressions match the reference evaluator`, () => {
         const want16 = e.eval(16), want8 = e.eval(8);
         const run = (): Record<string, number> | string => {
             try {
-                const r = runPlm(program(e.text), 3_000_000);
+                const r = runPlm(program(e.text), 3_000_000, undefined, portValue);
                 return {
                     word: r.word(0xe000), byte: r.byte(0xe002),
                     wordElement: r.word(0xe014), byteElement: r.byte(0xe024),
@@ -402,7 +408,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         // change what they compute.
         const gap = 1 + rand(120), interrupted = rand(4) === 0;
         const outcome = (source: string, interrupts?: Interrupts): unknown => {
-            const r = runPlm(source, interrupts ? 1_000_000_000 : 50_000_000, interrupts);     // the handler can take 99% of the time
+            const r = runPlm(source, interrupts ? 1_000_000_000 : 50_000_000, interrupts, portValue);     // the handler can take 99% of the time
             const words = (at: number, k: number): number[] => Array.from({ length: k }, (_, i) => r.word(at + 2 * i));
             if (interrupts) expect([where, r.word(0xe100)]).toEqual([where, r.interrupts]);
             return [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8), ...r.mem.subarray(0xe040, 0xe058)];

@@ -548,3 +548,52 @@ describe("predeclared procedures", () => {
         expect(word(`DECLARE SIZE ADDRESS; DECLARE LAST BYTE(3); SIZE = 7; LAST(1) = 4; R = SIZE * 10 + LAST(1);`)).toBe(74);
     });
 });
+
+describe("ports", () => {
+    const ports = (src: string, input: (n: number) => number = (n) => n * 10) =>
+        runPlm(VARS + src, 5_000_000, undefined, input);
+
+    test("INPUT reads and OUTPUT writes", () => {
+        const r = ports(`X = 7; OUTPUT(2) = X; OUTPUT(0FFH) = X + 1; W = INPUT(3) + 500; OUTPUT(1) = INPUT(4); R = W;`);
+        expect(r.io).toEqual(["out 2 = 7", "out 255 = 8", "in 3", "in 4", "out 1 = 40"]);
+        expect(r.word(R)).toBe(530);
+    });
+    test("in expressions, on either side", () => {
+        const want: [string, number][] = [
+            ["INPUT(5) - X", 43], ["X + INPUT(5)", 57], ["INPUT(5) - INPUT(2)", 30], ["INPUT(5) / INPUT(1)", 5],
+            ["(X * 3) XOR INPUT(1)", 31], ["SHR(INPUT(8), 4)", 5], ["100 - INPUT(1)", 90], ["INPUT(5) > INPUT(2)", 255], ["A(INPUT(1) / 5)", 9],
+        ];
+        for (const [e, n] of want) {
+            expect([e, ports(`DECLARE A BYTE(3); A(2) = 9; X = 7; Q = ${e};`).byte(Q)]).toEqual([e, n]);
+        }
+    });
+    test("several targets at once", () => {
+        const r = ports(`DECLARE A BYTE(3); X = 1; A(X), OUTPUT(1), W, OUTPUT(2) = 300 + X; R = W; Q = A(1);`);
+        expect(r.io).toEqual(["out 1 = 45", "out 2 = 45"]);
+        expect([r.word(R), r.byte(Q)]).toEqual([301, 45]);
+    });
+    test("a loop polls until the device is ready", () => {
+        let polls = 0;
+        const r = ports(`X = 0; DO WHILE (INPUT(1) AND 80H) = 0; X = X + 1; END; Q = X;`, () => ++polls > 5 ? 0x80 : 0x7f);
+        expect(r.byte(Q)).toBe(5);
+        const out = ports(`DO X = 1 TO 4; OUTPUT(9) = X; END;`);
+        expect(out.io).toEqual([1, 2, 3, 4].map((n) => `out 9 = ${n}`));
+    });
+    test("every INPUT in a condition is read", () => {
+        expect(ports(`IF INPUT(1) = 0 AND INPUT(2) = 20 THEN X = 1;`).io).toEqual(["in 1", "in 2"]);
+        expect(ports(`IF INPUT(1) = 10 OR INPUT(2) = 20 THEN X = 1;`).io).toEqual(["in 1", "in 2"]);
+        expect(ports(`X = INPUT(1); X = INPUT(1); OUTPUT(3) = 0; OUTPUT(3) = 0;`).io).toEqual(["in 1", "in 1", "out 3 = 0", "out 3 = 0"]);
+    });
+    test("port numbers are constants from 0 to 255", () => {
+        expect(ports(`DECLARE BASE LITERALLY '10H'; OUTPUT(BASE + 1) = 5;`).io).toEqual(["out 17 = 5"]);
+        expect(() => ports(`OUTPUT(X) = 1;`)).toThrow(/port number of OUTPUT must be a constant/);
+        expect(() => ports(`X = INPUT(X);`)).toThrow(/port number of INPUT must be a constant/);
+        expect(() => ports(`OUTPUT(256) = 1;`)).toThrow(/out of range: 256/);
+        expect(() => ports(`OUTPUT(1) = 256;`)).toThrow(/byte literal out of range/);
+    });
+    test("a program's own INPUT and OUTPUT win", () => {
+        const r = ports(`DECLARE OUTPUT BYTE(4); INPUT: PROCEDURE (N) BYTE; DECLARE N BYTE; RETURN N + 1; END INPUT;
+            OUTPUT(2) = INPUT(5); Q = OUTPUT(2);`);
+        expect([r.byte(Q), r.io]).toEqual([6, []]);
+    });
+});

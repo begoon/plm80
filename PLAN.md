@@ -43,7 +43,7 @@ Correctness first, then speed and size. Ticked items are done.
 ## 5. Language
 
 - [x] `BASED` variables
-- [x] `LENGTH`, `LAST`, `SIZE`, `DEC`, `MOVE`, `TIME`
+- [x] `LENGTH`, `LAST`, `SIZE`, `DEC`, `MOVE`, `TIME`, `INPUT`, `OUTPUT`
 - [x] `INTERRUPT n` procedures, `ENABLE`, `DISABLE`, `HALT`
 - [x] `STRUCTURE`, address of elements and members, sizes before the type
 

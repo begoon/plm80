@@ -8,7 +8,7 @@ import { Labels } from "./labels.ts";
 import { canReach, type Resolution, type Sym } from "./sema.ts";
 import { peephole } from "./peephole.ts";
 import { RUNTIME, RUNTIME_NEEDS } from "./runtime.ts";
-import { Usage, type LoopUsage } from "./usage.ts";
+import { nodes, Usage, type LoopUsage } from "./usage.ts";
 
 export type CodegenOptions = {
     origin?: number;
@@ -341,19 +341,40 @@ class Codegen {
         const width: Width = types.includes("word") ? "word" : "byte";
         this.evalValue(s.value, width);
         s.targets.forEach((t, i) => {
-            const place = this.place(t), reg = this.inReg(t);
+            const place = this.place(t), reg = this.inReg(t), port = this.isPort(t);
             // Direct stores leave the value (A or HL) intact, indexed ones do not.
-            const keep = !place && !reg && i < s.targets.length - 1;
+            const keep = !place && !reg && !port && i < s.targets.length - 1;
             if (keep) this.ins("push", width === "word" ? "h" : "psw");
             if (width === "word" && types[i] === "byte") this.wordToByte();
-            if (reg) this.toReg();
+            if (port) this.output(t);
+            else if (reg) this.toReg();
             else if (place) this.ins(types[i] === "byte" ? "sta" : "shld", place.label);
             else this.storeIndexed(t, types[i]!);
             if (keep) this.ins("pop", width === "word" ? "h" : "psw");
         });
     }
 
+    // OUTPUT(n) on the left of an assignment.
+    private isPort(t: LValue): t is Extract<LValue, { kind: "index" }> {
+        return this.res.predeclared.get(t) === "OUTPUT";
+    }
+    private output(t: Extract<LValue, { kind: "index" }>): void {
+        this.ins("out", this.portNumber(t.name, t.index));
+    }
+    // The port is part of the instruction, so it has to be known now.
+    private portNumber(name: string, e: Expr): string {
+        const n = this.fold(e, "word");
+        if (n === null) throw new CodegenError(`the port number of ${name} must be a constant`, e.pos);
+        if (n > 0xff) throw new CodegenError(`port number out of range: ${n}`, e.pos);
+        return hex8(n);
+    }
+
     private emitSingleAssign(t: LValue, value: Expr): void {
+        if (this.isPort(t)) {
+            this.evalValue(value, "byte");
+            this.output(t);
+            return;
+        }
         const width = this.targetWidth(t);
         const place = this.place(t), reg = this.inReg(t);
         const step = width === "byte" || reg ? this.smallStep(t, value, width) : 0;
@@ -423,6 +444,7 @@ class Codegen {
     }
 
     private targetWidth(t: LValue): Width {
+        if (this.isPort(t)) return "byte";
         const sym = this.res.symOf.get(t);
         if (!sym || (sym.kind !== "var" && sym.kind !== "param")) {
             throw new CodegenError(`cannot resolve assignment target '${t.name}'`, t.pos);
@@ -1027,6 +1049,12 @@ class Codegen {
         }
     }
 
+    // Reading a port can change the device, so it must not be skipped.
+    private readsPort(e: Expr): boolean {
+        for (const node of nodes(e)) if (this.res.predeclared.get(node as Expr) === "INPUT") return true;
+        return false;
+    }
+
     // A constant, a register or a fixed place: loading it touches only A, or only HL and A.
     private isLeaf(e: Expr): boolean {
         return this.fold(e, "word") !== null || this.inReg(e) || this.place(e) !== null;
@@ -1035,6 +1063,7 @@ class Codegen {
     // True if evaluating `e` is known to leave B and C alone.  Must agree with
     // the paths taken by emitBinary.
     private keepsBC(e: Expr): boolean {
+        if (this.res.predeclared.get(e) === "INPUT") return true;
         if (this.isLeaf(e)) return true;
         const el = e.kind === "addrOf" ? this.addressed(e) : this.locate(e);
         if (el) return this.addrKeepsBC(el);
@@ -1139,8 +1168,10 @@ class Codegen {
         switch (e.kind) {
             case "ref":
             case "call": {
-                if (e.kind === "call" && this.res.predeclared.has(e)) {
-                    this.emitDecimal(e.args[0]!);
+                const predeclared = this.res.predeclared.get(e);
+                if (e.kind === "call" && predeclared) {
+                    if (predeclared === "DEC") this.emitDecimal(e.args[0]!);
+                    else this.ins("in", this.portNumber(e.name, e.args[0]!));
                     this.convert("byte", want);
                     return;
                 }
@@ -1569,7 +1600,8 @@ class Codegen {
             this.condJump(e.arg, target, !when);
             return;
         }
-        if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) && !this.hasCall(e.rhs)) {
+        if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && this.isBoolean(e) &&
+            !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
             // "a AND b" is false, and "a OR b" true, as soon as one side is.
             if ((e.op === "OR") === when) {
                 this.condJump(e.lhs, target, when);
