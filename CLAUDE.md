@@ -39,6 +39,7 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | `src/codegen.ts` | Tree-walking emitter → asm8 text. Consults `Resolution` for symbol kinds and label names. Throws `CodegenError` for unsupported constructs (always with a position and a hint). |
 | `src/asm.ts` | Instruction objects (`Line`) and their asm8 text form. |
 | `src/peephole.ts` | Jump simplification and redundant-load removal on the instruction stream. `AT` variables are volatile. |
+| `src/carry.ts` | `CarryFlow`: which operations may be the last to set the carry before a `CARRY`, `PLUS`, `MINUS`, `SCL` or `SCR` (`saves`), and uses with nothing before them (`blind`). |
 | `src/usage.ts` | Which variables a loop and the procedures it calls touch; decides what may live in a register. |
 | `src/labels.ts` | Gives every symbol a unique asm label (`foo`, `proc_x`, numeric suffix on collision). Always go through it. |
 | `src/cli.ts` | Argument parsing; chooses which stage to run (`--tokens`, `--ast`, `--check`, otherwise full compile). |
@@ -74,6 +75,12 @@ An array or structure array without an index is its first element. Labels after 
 Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` or an address variable (`res.leaves`; `passParams` loads BC/DE from the slots first).
 
 Expressions with side effects: `:=` is an `embed` node. `hasCall(e)` without a target is true for it, `assigns(e)` finds it. Order is left to right, indexes on the left of an assignment first (`addressesFirst`). A `push b` / `pop b` pair must not enclose the evaluation of an `embed` whose target is in BC: `emitCall` pushes after the arguments, and `Usage.pinned` covers the calls that cannot.
+
+The carry is defined by the language, not by the instructions: an operation in `carry.saves` stores it in `rt_carry` (`saveCarry`, keeps registers and flags), uses load it from there. Such operations and all uses go through `emitCarrySum` / `emitCarryShift` / `emitDecimal`, take no shortcuts, never touch BC, and count as `hasCall` so that order is kept and a condition does not skip them. An interrupt procedure saves the slot. A new shortcut for `+`, `-` or a shift must check `carry.saves`.
+
+A condition may be split at `AND` / `OR` only if `splits(e)`: a byte side of a word condition is computed as a word, which `/` and `MOD` depend on.
+
+`BASED S.PTR`: `res.baseOf` is the structure, `res.baseOffset` the member's offset. A `LITERALLY` is known until the `END` of its block (`preprocess`).
 
 Strings of one or two characters are numbers in the parser (`charValue`), except alone in `INITIAL (...)` or `.(...)`, which use `constantList`.
 

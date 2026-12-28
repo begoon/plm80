@@ -81,10 +81,10 @@ Sections A to C are in the order suggested; the rest
 can be picked in any order.
 
 The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3), of
-which 51 compile and assemble as they are, once their external names are given
-some address. Three tools of CP/M 2.2 were also run, on the simulator with a
+which 62 compile and assemble as they are, once their external names are given
+some address. Five tools of CP/M 2.2 were also run, on the simulator with a
 small file system, and do their job: `LOAD` (also an older version, which jumps
-out of nested procedures), `STAT` and `SUBMIT`. The others
+out of nested procedures), `STAT`, `SUBMIT`, `ED` and `PIP`. The others
 stopped first at the causes counted here. A file can have more behind the first
 one. About ten can not be compiled by anyone: they are damaged copies, with
 missing quotes or stray characters, or lack a file they include.
@@ -103,19 +103,20 @@ after `ELSE` made the branch run always.
 - [x] `.NAME` of a procedure or label, also in `DATA`
 - [x] An array name without an index means element 0
 - [x] A label after `THEN`, `ELSE` or in `DO CASE` belongs to the statement
-- [ ] Run `ED`, which compiles now, on the simulator
-- [ ] `CARRY`, `ZERO`, `SIGN`, `PARITY`, `PLUS`, `MINUS`, `SCL`, `SCR` (9 files, `PIP` among them).
-      The hard one: they see the flags of the instruction before, so the order
-      Intel's compiler generates matters, and the peephole pass must keep it
+- [x] Run `ED` on the simulator
+- [x] `CARRY`, `PLUS`, `MINUS`, `SCL`, `SCR` (9 files, `PIP` among them), defined
+      by the order of the program instead of Intel's instructions. No source
+      uses `ZERO`, `SIGN` or `PARITY`
+- [x] A `LITERALLY` is known only in the block that declares it (`PIP`)
 - [x] `CALL` through an address variable
 - [x] `GO TO` from a nested procedure to a label of the procedure around it
-- [ ] `BASED` on a member of a structure, `BASED S.PTR` (2 files)
+- [x] `BASED` on a member of a structure, `BASED S.PTR` (2 files)
 - [ ] Labels that belong to their `DO` block instead of the whole procedure
 - [ ] `DATA` stored between the procedures, for programs that look for a
       procedure behind it (`cycle-detection`)
 
-Done when the CP/M 2.2 tools (`ED`, `PIP`, `STAT`, `SUBMIT`, `LOAD`) compile and
-do their job under a CP/M emulator.
+The CP/M 2.2 tools (`ED`, `PIP`, `STAT`, `SUBMIT`, `LOAD`) compile and do their
+job on the simulator with a small CP/M around it.
 
 ## B. Programs of several files
 

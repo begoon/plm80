@@ -1084,6 +1084,80 @@ describe("GO TO from a nested procedure to one around it", () => {
     });
 });
 
+describe("the carry flag", () => {
+    const add = "A: PROCEDURE; X = X + Y; END A; ";
+    test("CARRY is that of the last addition, subtraction or shift", () => {
+        expect(word("X = 200; Y = 100; X = X + Y; R = CARRY;")).toBe(255);
+        expect(word("X = 100; Y = 100; X = X + Y; R = CARRY;")).toBe(0);
+        expect(word("X = 1; Y = 2; X = X - Y; IF CARRY THEN R = 1; ELSE R = 2;")).toBe(1);
+        expect(word("V = 0FFFFH; V = V + 1; R = CARRY;")).toBe(255);
+        expect(word("X = 6; R = 0; X = SHR(X, 1); IF CARRY = 0FFH THEN R = 1; X = SHR(X, 1); IF CARRY = 0FFH THEN R = R + 2;")).toBe(2);
+        expect(word("X = 255; X = X + 1; R = CARRY;")).toBe(255);
+    });
+    test("bytes carry at 8 bits, also where a word is wanted", () => {
+        expect(word("X = 200; Y = 100; V = X + Y; R = CARRY; IF V <> 300 THEN R = 1;")).toBe(255);
+    });
+    test("PLUS and MINUS continue a longer number", () => {
+        expect(word("X = 99H; Y = 12H; X = DEC(X + 1); Y = DEC(Y PLUS 0); R = SHL(DOUBLE(Y), 8) + X;")).toBe(0x1300);
+        expect(word("X = 0; Y = 5; X = X - 1; Y = Y MINUS 0; R = SHL(DOUBLE(Y), 8) + X;")).toBe(0x4ff);
+    });
+    test("SCL and SCR shift it in", () => {
+        expect(word("X = 81H; Y = 1; X = SHL(X, 1); Y = SCL(Y, 1); R = SHL(DOUBLE(Y), 8) + X;")).toBe(0x302);
+        expect(word("V = 1; X = 0; V = SHR(V, 1); X = SCR(X, 1); R = X;")).toBe(0x80);
+    });
+    test("is known in and after procedures, and across jumps and loops", () => {
+        expect(word(`${add} X = 200; Y = 100; CALL A; R = CARRY;`)).toBe(255);
+        expect(word(`C: PROCEDURE; IF CARRY THEN R = R + 1; END C; R = 0; X = 200; DO Y = 20 TO 60 BY 20; X = X + Y; CALL C; END;`)).toBe(1);
+        expect(word(`X = 200; Y = 100; X = X + Y; GO TO L; X = 1; X = X + 1; L: R = CARRY;`)).toBe(255);
+        expect(word(`X = 128; R = 0; DO WHILE X <> 0; X = SHL(X, 1); R = CARRY; END;`)).toBe(255);
+    });
+    test("follows a call through an address", () => {
+        const c = "C: PROCEDURE; IF CARRY THEN R = R + 1; X = X + X; END C; DECLARE P ADDRESS; P = .C; R = 0;";
+        expect(word(`${c} X = 200; Y = 100; X = X + Y; CALL P; IF CARRY THEN R = R + 10;`)).toBe(1);
+        expect(word(`${c} X = 200; X = X - 20; CALL P; IF CARRY THEN R = R + 10;`)).toBe(10);
+    });
+    test("an index does not change it, nor does a shift by nothing", () => {
+        expect(word("DECLARE T (4) BYTE; X = 1; Y = 0; T(X + 1) = Y - X; R = CARRY;")).toBe(255);
+        expect(word("X = 255; Y = 1; X = X + Y; X = SHR(X, 0); R = CARRY;")).toBe(255);
+        expect(word("DECLARE N BYTE; N = 0; X = 255; Y = 1; X = X + Y; X = SHR(X, N); R = CARRY;")).toBe(255);
+    });
+    test("the operand on the left is taken before the one on the right changes it", () => {
+        expect(word("X = 200; Y = 100; X = X + Y; R = CARRY + (Y + 1);")).toBe(255 + 101);
+    });
+    test("survives an interrupt that adds", () => {
+        const src = `DECLARE (G, N) BYTE; H: PROCEDURE INTERRUPT 7; G = G + 0; G = G + 1; N = CARRY; END H; G, R = 0; ENABLE;
+            DO V = 1 TO 200; X = 200; Y = 100; X = X + Y; IF CARRY THEN R = R + 1; END; DISABLE;`;
+        const r = runPlm(VARS + src, 5_000_000, { n: 7, gap: () => 97 });
+        expect(r.interrupts).toBeGreaterThan(50);
+        expect(r.word(R)).toBe(200);
+    });
+    test("costs nothing where nobody asks", () => {
+        const out = compile("DECLARE (X, Y) BYTE; X = X + Y; Y = Y + 1; IF CARRY THEN X = 0; X = X + 1;");
+        expect(out.match(/sta +rt_carry/g)).toHaveLength(1);
+        expect(compile("DECLARE X BYTE; X = X + 1;")).not.toContain("rt_carry");
+    });
+    test("is an error where nothing sets it, and the other flags are not known", () => {
+        expect(() => compile("DECLARE X BYTE; X = CARRY;")).toThrow(/1:21: the carry flag is not known here/);
+        expect(() => compile("DECLARE X BYTE; P: PROCEDURE EXTERNAL; END P; X = X + 1; CALL P; X = X PLUS 1;")).toThrow(/the carry flag is not known here/);
+        expect(() => compile("DECLARE X BYTE; X = X + 1; IF ZERO THEN X = 1;")).toThrow(/flag ZERO is not supported/);
+        expect(word("DECLARE (ZERO, CARRY) BYTE; ZERO = 3; CARRY = 4; R = ZERO + CARRY;")).toBe(7);
+    });
+});
+
+describe("BASED on a member of a structure", () => {
+    const s = "DECLARE S STRUCTURE (A BYTE, P ADDRESS, Q(2) ADDRESS), T (4) BYTE INITIAL (1, 2, 3, 4), B BASED S.P (4) BYTE, F BASED S.P BYTE; ";
+    test("follows the pointer in it", () => {
+        expect(word(`${s} S.P = .T; B(1) = 20; S.P = S.P + 1; R = F + B(2) * 100;`)).toBe(420);
+        expect(word(`${s} DECLARE C BASED S.P STRUCTURE (X BYTE, W ADDRESS); S.P = .T; X = 0; R = C.W;`)).toBe(0x302);
+        expect(word(`${s} S.P = .T; R = 0; DO X = 0 TO 3; R = R + B(X); S.A = X; END;`)).toBe(10);
+    });
+    test("the member has to be a plain ADDRESS", () => {
+        for (const base of ["S.A", "S.Q", "S.Z", "T.P"]) {
+            expect(() => runPlm(`${s} DECLARE G BASED ${base} BYTE; G = 1;`)).toThrow(/must be an ADDRESS member/);
+        }
+    });
+});
+
 test("a quotient in a word condition is computed as a word", () => {
     const vars = "DECLARE N BYTE, BIG ADDRESS; X = 255; N = 1; BIG = 256;";
     expect(word(`${vars} R = 2; IF X / (-N) OR BIG THEN R = 1;`)).toBe(2);

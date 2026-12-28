@@ -225,12 +225,15 @@ class Parser {
         this.eatPunct(";");
     }
 
-    // NAME or NAME BASED POINTER
-    private declaredName(): { name: string; based?: string; pos: Pos } {
+    // NAME or NAME BASED POINTER or NAME BASED STRUCTURE.MEMBER
+    private declaredName(): { name: string; based?: string; basedMember?: string; pos: Pos } {
         const { text, pos } = this.eatIdent();
         if (!this.isKw("BASED")) return { name: text, pos };
         this.eatKw("BASED");
-        return { name: text, based: this.eatIdent().text, pos };
+        const based = this.eatIdent().text;
+        if (!this.isPunct(".")) return { name: text, based, pos };
+        this.eatPunct(".");
+        return { name: text, based, basedMember: this.eatIdent().text, pos };
     }
 
     // One element of a DECLARE: a name, or a list of them, and its attributes.
@@ -301,6 +304,7 @@ class Parser {
                 base.at = i === 0 ? at : { kind: "bin", op: "+", lhs: at, rhs: { kind: "num", value: i * bytesOf(type), pos: n.pos }, pos: n.pos };
             }
             if (n.based !== undefined) base.based = n.based;
+            if (n.basedMember !== undefined) base.basedMember = n.basedMember;
             out.push(base);
         }
     }
@@ -310,6 +314,7 @@ class Parser {
         const values: Expr[] = [];
         do {
             this.eatPunct(values.length === 0 ? "(" : ",");
+            if (values.length > 0 && this.isPunct(")")) break;      // .(1, 2,) is accepted
             const t = this.at();
             if (t.kind === "string" && (this.isPunct(",", 1) || this.isPunct(")", 1))) {
                 this.i++;
@@ -671,8 +676,8 @@ class Parser {
 
     private addExpr(): Expr {
         let lhs = this.mulExpr();
-        while (this.isPunct("+") || this.isPunct("-")) {
-            const op = (this.at().text as "+" | "-");
+        while (this.isPunct("+") || this.isPunct("-") || this.isKw("PLUS") || this.isKw("MINUS")) {
+            const op = (this.at().text as "+" | "-" | "PLUS" | "MINUS");
             const pos = this.at().pos;
             this.i++;
             const rhs = this.mulExpr();

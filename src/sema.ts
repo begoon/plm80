@@ -62,6 +62,8 @@ export type Resolution = {
     memberOf: Map<MemberRef, Member>;
     // The pointer behind each BASED variable.
     baseOf: Map<Decl, Sym>;
+    // Where in it the pointer is, if it is a member of a structure.
+    baseOffset: Map<Decl, number>;
     // Procedures that jump to an absolute address, passing their parameters on.
     leaves: Set<Proc>;
     // GO TO statements in procedures that jump into the main program, and the
@@ -86,14 +88,14 @@ export type Resolution = {
     // outside; some are in both.
     inInterrupt: Set<Proc>;
     outsideInterrupt: Set<Proc>;
-    // Uses of the predeclared DEC, DOUBLE, INPUT, MOVE, OUTPUT, STACKPTR and TIME.
+    // Uses of the predeclared CARRY, SCL, SCR, DEC, DOUBLE, INPUT, MOVE, OUTPUT, STACKPTR and TIME.
     predeclared: Map<Expr | LValue | CallStmt, Predeclared>;
     // Values of LENGTH, LAST and SIZE.
     constOf: Map<Expr, number>;
 };
 
 // These names are not reserved: a program may declare its own instead.
-export type Predeclared = "DEC" | "DOUBLE" | "INPUT" | "MOVE" | "OUTPUT" | "STACKPTR" | "TIME";
+export type Predeclared = "CARRY" | "SCL" | "SCR" | "DEC" | "DOUBLE" | "INPUT" | "MOVE" | "OUTPUT" | "STACKPTR" | "TIME";
 const PREDECLARED_CALLS = new Map<string, { name: Predeclared; args: number }>([
     ["MOVE", { name: "MOVE", args: 3 }], ["TIME", { name: "TIME", args: 1 }],
 ]);
@@ -126,6 +128,7 @@ export function analyze(program: Program): Resolution {
         predeclared: new Map(),
         constOf: new Map(),
         baseOf: new Map(),
+        baseOffset: new Map(),
         leaves: new Set(),
         unwinds: new Map(),
         stackOf: new Map(),
@@ -377,6 +380,16 @@ class Analyzer {
         if (d.based === undefined) return;
         const base = scope.lookup(d.based);
         if (!base) throw new SemaError(`undefined base '${d.based}' of '${d.name}'`, d.pos);
+        if (d.basedMember !== undefined) {
+            const type = base.kind === "var" && base.decl.based === undefined ? base.decl.type : undefined;
+            const member = type?.kind === "struct" && type.count === undefined ? type.members.find((m) => m.name === d.basedMember) : undefined;
+            if (member?.type.kind !== "address" && member?.type.kind !== "word") {
+                throw new SemaError(`base '${d.based}.${d.basedMember}' of '${d.name}' must be an ADDRESS member of a STRUCTURE that is not BASED or an array`, d.pos);
+            }
+            this.res.baseOf.set(d, base);
+            this.res.baseOffset.set(d, member!.offset);
+            return;
+        }
         const isPointer = (base.kind === "var" || base.kind === "param") &&
             (base.decl.type.kind === "address" || base.decl.type.kind === "word") && base.decl.based === undefined;
         if (!isPointer) {
@@ -616,6 +629,12 @@ class Analyzer {
 
     // DEC(sum), INPUT(port), LENGTH(array), LAST(array) and SIZE(variable).
     private predeclaredFunction(e: Extract<Expr, { kind: "call" }>, scope: Scope): ResolvedType | null {
+        if (e.name === "SCL" || e.name === "SCR") {
+            this.checkArgCount(e, 2);
+            for (const a of e.args) this.typeExpr(a, scope);
+            this.res.predeclared.set(e, e.name);
+            return { kind: this.res.typeOf.get(e.args[0]!)?.kind === "byte" ? "byte" : "word" };
+        }
         if (!["DEC", "DOUBLE", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
         this.checkArgCount(e, 1);
         const arg = e.args[0]!;
@@ -681,6 +700,13 @@ class Analyzer {
                 if (!sym && e.name === "STACKPTR") {
                     this.res.predeclared.set(e, "STACKPTR");
                     return { kind: "address" };
+                }
+                if (!sym && e.name === "CARRY") {
+                    this.res.predeclared.set(e, "CARRY");
+                    return { kind: "byte" };
+                }
+                if (!sym && ["ZERO", "SIGN", "PARITY"].includes(e.name)) {
+                    throw new SemaError(`the flag ${e.name} is not supported; test the value itself`, e.pos);
                 }
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
                 this.res.symOf.set(e, sym);

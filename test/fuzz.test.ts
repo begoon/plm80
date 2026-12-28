@@ -682,3 +682,141 @@ test(`${CASES} random recursive programs match the reference interpreter`, () =>
     }
     expect(checked).toBeGreaterThan(CASES / 6);
 }, 120_000);
+
+/*  Random programs about the carry flag.  The interpreter keeps one flag that
+    every addition, subtraction, shift, rotation and DEC sets as it runs.   */
+
+test(`${CASES} random programs agree with the interpreter about the carry`, () => {
+    const rand = rng(SEED + 3000);
+    const pick = <T>(xs: readonly T[]): T => xs[rand(xs.length)]!;
+    let cy = 0;
+    const B: Record<string, number> = {}, W: Record<string, number> = {}, T = [0, 0, 0, 0];
+    const bit = (v: number, n: number): number => (v >>> n) & 1;
+    const procs: { name: string; run(): void }[] = [];
+    let id = 0;
+
+    const node = (depth: number): Node => {
+        const kind = depth === 0 ? rand(4) : rand(14);
+        if (kind === 0) { const n = pick(["X", "Y", "Z"]); return { text: n, width: 8, eval: () => B[n]! }; }
+        if (kind === 1) { const n = pick(["U", "V"]); return { text: n, width: 16, eval: (w) => mask(W[n]!, w) }; }
+        if (kind === 2) return { text: "CARRY", width: 8, eval: () => cy ? 255 : 0 };
+        if (kind === 3) return { text: "T(X + Y AND 3)", width: 8, eval: () => T[(B.X! + B.Y!) & 3]! };
+        const a = node(depth - 1), n = pick([0, 1, 1, 2, 7]);
+        if (kind === 4) {
+            const v = pick([1, 255, 0, 100]), op = pick(["+", "-", "PLUS", "MINUS"]);
+            return sum(a, { text: String(v), width: 8, eval: () => v }, op);
+        }
+        if (kind === 5 || kind === 6) {
+            const op = pick(["SHL", "SHR", "ROL", "ROR", "SCL", "SCR"]), byName = rand(3) === 0;
+            return {
+                text: `${op}(${a.text}, ${byName ? `N${n}` : n})`, width: a.width,
+                eval: (w) => {
+                    let v = a.eval(a.width);
+                    const top = a.width - 1;
+                    for (let i = 0; i < n; i++) {
+                        const left = op.endsWith("L"), out = bit(v, left ? top : 0), into = op[0] === "R" ? out : op[1] === "C" ? cy : 0;
+                        v = left ? mask(v << 1, a.width) | into : (v >>> 1) | (into << top);
+                        cy = out;
+                    }
+                    return mask(v, w);
+                },
+            };
+        }
+        const b = node(depth - 1);
+        if (kind === 7) {
+            const op = pick(["+", "PLUS"]);
+            return {
+                text: `DEC(${a.text} ${op} ${b.text})`, width: 8,
+                eval: () => {
+                    const p = a.eval(8), q = b.eval(8), c = op === "PLUS" ? cy : 0, s = p + q + c;
+                    let v = s & 255, add = 0;
+                    const half = (p & 15) + (q & 15) + c > 15;
+                    if ((v & 15) > 9 || half) add = 6;
+                    const high = v > 0x99 || s > 255;
+                    if (high) add |= 0x60;
+                    v = (v + add) & 255;
+                    cy = high ? 1 : 0;
+                    return v;
+                },
+            };
+        }
+        if (kind === 8) {
+            const op = pick(["XOR", "AND", "OR", "*", "<", "="]), rel = op === "<" || op === "=", own: Width = a.width === 16 || b.width === 16 ? 16 : 8;
+            return {
+                text: `(${a.text} ${op} ${b.text})`, width: rel ? 8 : own,
+                eval: (w) => {
+                    const at: Width = own === 16 || (!rel && w === 16) ? 16 : 8, p = a.eval(at), q = b.eval(at);
+                    return mask(op === "<" ? (p < q ? 255 : 0) : op === "=" ? (p === q ? 255 : 0) : op === "*" ? Math.imul(p, q) : op === "AND" ? p & q : op === "OR" ? p | q : p ^ q, w);
+                },
+            };
+        }
+        if (kind === 9) return { text: `F(${a.text})`, width: 8, eval: () => { const v = a.eval(8) + B.Z!; cy = v > 255 ? 1 : 0; return v & 255; } };
+        if (kind === 10) return { text: `(Z := ${a.text})`, width: a.width, eval: (w) => { const v = a.eval(a.width); B.Z = v & 255; return mask(v, w); } };
+        return sum(a, b, pick(["+", "-", "PLUS", "MINUS"]));
+    };
+    const sum = (a: Node, b: Node, op: string): Node => {
+        const own: Width = a.width === 16 || b.width === 16 ? 16 : 8;
+        return {
+            text: `(${a.text} ${op} ${b.text})`, width: own,
+            eval: (w) => {
+                const at: Width = own === 16 || w === 16 ? 16 : 8, p = a.eval(at), q = b.eval(at), c = op.length > 1 ? cy : 0;
+                const down = op === "-" || op === "MINUS";
+                const lp = mask(p, own), lq = mask(q, own);
+                cy = down ? (lp < lq + c ? 1 : 0) : lp + lq + c > (own === 8 ? 255 : 65535) ? 1 : 0;
+                return mask(down ? p - q - c : p + q + c, w);
+            },
+        };
+    };
+    const statement = (depth: number): Step => {
+        const e = node(1 + rand(2)), kind = depth === 0 ? rand(4) : rand(11);
+        if (kind === 0) { const n = pick(["X", "Y", "Z"]); return { text: `${n} = ${e.text};`, run: () => { B[n] = e.eval(8); } }; }
+        if (kind === 1) { const n = pick(["U", "V"]); return { text: `${n} = ${e.text};`, run: () => { W[n] = e.eval(16); } }; }
+        if (kind === 2) return { text: `T(Y + 1 AND 3) = ${e.text};`, run: () => { const v = e.eval(8); T[(B.Y! + 1) & 3] = v; } };
+        if (kind === 3) { const n = pick(["X", "Y"]); return { text: `${n} = ${n} + 1; Z = CARRY;`, run: () => { const v = B[n]! + 1; cy = v > 255 ? 1 : 0; B[n] = v & 255; B.Z = cy ? 255 : 0; } }; }
+        const some = (): Step => { const s = Array.from({ length: 1 + rand(3) }, () => statement(depth - 1)); return { text: s.map((x) => x.text).join(" "), run: () => s.forEach((x) => x.run()) }; };
+        if (kind === 4 || kind === 5) {
+            const yes = some(), no = some();
+            return { text: `IF ${e.text} THEN DO; ${yes.text} END; ELSE DO; ${no.text} END;`, run: () => { if (e.eval(8) & 1) yes.run(); else no.run(); } };
+        }
+        if (kind === 6) {
+            const k = `K${id++}`, n = rand(4), body = some();
+            return { text: `DO; DECLARE ${k} BYTE; DO ${k} = 1 TO ${n}; ${body.text} END; END;`, run: () => { for (let i = 0; i < n; i++) body.run(); } };
+        }
+        if (kind === 9) {
+            const cases = [some(), some(), some()];
+            return {
+                text: `DO CASE X AND 1 + (Y AND 1); ${cases.map((c) => `DO; ${c.text} END;`).join(" ")} END;`,
+                run: () => { const s = 1 + (B.Y! & 1); cy = 0; cases[B.X! & s]!.run(); },
+            };
+        }
+        if (kind === 10) {
+            const k = `K${id++}`, n = rand(4), body = some();
+            return { text: `DO; DECLARE ${k} BYTE; DO ${k} = 1 TO ${n} BY N0 + 1; ${body.text} END; END;`, run: () => { for (let i = 0; i < n; i++) { body.run(); cy = 0; } } };
+        }
+        if (kind === 7 && procs.length > 0) { const p = pick(procs); return { text: `CALL ${p.name};`, run: p.run }; }
+        const name = `P${id++}`, body = some();
+        const run = body.run;
+        return { text: `DO; ${name}: PROCEDURE; ${body.text} END ${name}; CALL ${name}; Y = Y XOR CARRY; CALL ${name}; END;`, run: () => { run(); B.Y = B.Y! ^ (cy ? 255 : 0); run(); } };
+    };
+    for (let n = 0; n < CASES; n++) {
+        for (const k of ["X", "Y", "Z"]) B[k] = rand(256);
+        for (const k of ["U", "V"]) W[k] = rand(65536);
+        for (let i = 0; i < 4; i++) T[i] = rand(256);
+        const start = [...Object.entries(B), ...Object.entries(W)].map(([k, v]) => `${k} = ${v};`).join(" ") + T.map((v, i) => `T(${i}) = ${v};`).join(" ");
+        procs.length = 0;
+        const outer = statement(1);
+        const steps = Array.from({ length: 2 + rand(4) }, () => { if (procs.length === 0) procs.push({ name: "Q", run: outer.run }); return statement(2); });
+        const text = steps.map((s) => s.text).join("\n");
+        const src = `DECLARE OUT ADDRESS(10) AT (0E000H); DECLARE (X, Y, Z, C, N0, N1, N2, N7) BYTE; DECLARE T(4) BYTE; DECLARE (U, V) ADDRESS;
+            F: PROCEDURE (A) BYTE; DECLARE A BYTE; RETURN A + Z; END F;
+            Q: PROCEDURE; ${outer.text} END Q;
+            ${start} N0 = 0; N1 = 1; N2 = 2; N7 = 7; C = X + Y; ${text}
+            C = CARRY; OUT(0) = X; OUT(1) = Y; OUT(2) = Z; OUT(3) = U; OUT(4) = V; OUT(5) = C; DO X = 0 TO 3; OUT(6 + X) = T(X); END;`;
+        cy = B.X! + B.Y! > 255 ? 1 : 0;
+        steps.forEach((s) => s.run());
+        const want = [B.X, B.Y, B.Z, W.U, W.V, cy ? 255 : 0, ...T].map(Number);
+        let got: unknown;
+        try { const r = runPlm(src, 50_000_000); got = want.map((_, i) => r.word(0xe000 + 2 * i)); } catch (err) { got = String(err); }
+        expect([`program ${n}:\n${src}`, got]).toEqual([`program ${n}:\n${src}`, want]);
+    }
+}, 120_000);

@@ -11,11 +11,19 @@ import type { Keyword, Token } from "./token.ts";
     occurrences of NAME as an identifier are replaced by the macro's tokens,
     placed where the name stood.  Nested macros are expanded recursively;
     self-references are guarded to prevent infinite loops.  A macro may stand
-    for DECLARE or LITERALLY itself.                                      */
+    for DECLARE or LITERALLY itself, and is known until the END of the DO or
+    PROCEDURE it is declared in.                                          */
+
+type Macros = Map<string, Token[]>;
 
 export function preprocess(tokens: Token[]): Token[] {
-    const macros = new Map<string, Token[]>();
+    let macros: Macros = new Map();
+    const around: Macros[] = [];        // the macros known outside each open block
     const out: Token[] = [];
+    const block = (t: Token): void => {
+        if (isKw(t, "DO") || isKw(t, "PROCEDURE")) { around.push(macros); macros = new Map(macros); }
+        if (isKw(t, "END")) macros = around.pop() ?? macros;
+    };
     // The DECLARE being read.  `lead` is what to write before its next element,
     // DECLARE or a comma, and is null in the middle of an element.
     let inDeclare = false, lead: Token | null = null, written = 0, depth = 0;
@@ -24,6 +32,7 @@ export function preprocess(tokens: Token[]): Token[] {
         const expanded = expand(tokens[i]!, macros, new Set());
         if (!inDeclare) {
             const last = expanded.at(-1);
+            expanded.forEach(block);
             if (!isKw(last, "DECLARE")) { out.push(...expanded); continue; }
             out.push(...expanded.slice(0, -1));
             inDeclare = true; lead = last!; written = depth = 0;
@@ -67,7 +76,7 @@ function isEnd(t: Token | undefined): boolean {
     return t?.kind === "punct" && (t.text === "," || t.text === ";");
 }
 
-function expand(tok: Token, macros: Map<string, Token[]>, seen: Set<string>): Token[] {
+function expand(tok: Token, macros: Macros, seen: Set<string>): Token[] {
     if (!isName(tok) || !macros.has(tok.text) || seen.has(tok.text)) {
         return [tok];
     }

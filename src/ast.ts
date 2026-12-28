@@ -28,6 +28,7 @@ export type Decl = {
     data?: boolean;     // DATA: the initial values are constants
     at?: Expr;
     based?: string;     // name of the pointer variable
+    basedMember?: string;   // the pointer is this member of it
     linkage?: Linkage;
     pos: Pos;
 };
@@ -125,7 +126,7 @@ export type EmbedExpr = { kind: "embed"; target: LValue; value: Expr; pos: Pos }
 export type BuiltinName = "LOW" | "HIGH" | "SHR" | "SHL" | "ROR" | "ROL";
 
 export type BinOp =
-    | "+" | "-" | "*" | "/" | "MOD"
+    | "+" | "-" | "PLUS" | "MINUS" | "*" | "/" | "MOD"
     | "AND" | "OR" | "XOR"
     | "=" | "<>" | "<" | ">" | "<=" | ">=";
 

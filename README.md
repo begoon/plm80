@@ -24,12 +24,12 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Area | Supported |
 | --- | --- |
 | Types | `BYTE`, `WORD`, `ADDRESS`, fixed-size arrays of any scalar (`BUF(16) BYTE` or `BUF BYTE(16)`), `STRUCTURE (member type, ...)` and arrays of structures |
-| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `DATA(...)` for constants, `(*)` for a size counted from the values, `AT (addr)` or `AT (.NAME(3))` for placement, `DECLARE name BASED ptr TYPE` for access through a pointer, `LABEL` (accepted, not needed) |
+| Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `DATA(...)` for constants, `(*)` for a size counted from the values, `AT (addr)` or `AT (.NAME(3))` for placement, `DECLARE name BASED ptr TYPE` for access through a pointer, which may be a member (`BASED S.PTR`), `LABEL` (accepted, not needed) |
 | Blocks | `DECLARE` and procedures inside any `DO ... END` or procedure, known only there; a whole program as `NAME: DO; ... END NAME;` |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
 | Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `CALL pointer(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, also out of nested procedures, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
-| Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `DOUBLE(b)`, `MEMORY` (the bytes after the program), `INPUT(port)` |
-| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE`. The text may open a comment (`'/*'`) that the source closes, to switch code off |
+| Expressions | `+ - * / MOD AND OR XOR NOT`, `PLUS` / `MINUS` with carry, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `CARRY`, `SCL` / `SCR`, `DOUBLE(b)`, `MEMORY` (the bytes after the program), `INPUT(port)` |
+| Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE`, known in the block that declares it. The text may open a comment (`'/*'`) that the source closes, to switch code off |
 | Values in expressions | `'A'` and `'AB'` as numbers, `(A := B + 1)`, `.('TEXT', 13, 10)` and `.'TEXT'` for the address of constants |
 
 ### Not yet implemented
@@ -39,7 +39,7 @@ These either raise a `CodegenError` with a clear message, or are rejected at par
 - Linking: `PUBLIC` and `EXTERNAL` are understood, but one file is compiled at a time.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
-- Built-ins: `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, and `PLUS` / `MINUS`.
+- The flags `ZERO`, `SIGN` and `PARITY`: compare the value instead.
 
 ---
 
@@ -138,7 +138,8 @@ just serve-playground    # bundles docs/playground.js, serves docs/ on :8733
 | --- | --- |
 | `LENGTH(A)`, `LAST(A)` | Number of elements in an array, and the index of its last one. Compile-time constants. |
 | `SIZE(V)` | Bytes taken by a variable, array, element or structure. Compile-time constant. |
-| `DEC(A + B)` | Adds two bytes that each hold two decimal digits. A carry out of the top digit is lost. |
+| `DEC(A + B)` | Adds two bytes that each hold two decimal digits. See [the carry](#the-carry) for longer numbers. |
+| `CARRY`, `SCL(V, n)`, `SCR(V, n)` | See [the carry](#the-carry). |
 | `CALL MOVE(count, .from, .to)` | Copies `count` bytes, lowest address first. If the areas overlap, move only to lower addresses. |
 | `CALL TIME(n)` | Waits `n` × 202 clock cycles: 100 µs a unit at 2 MHz, longer on slower machines. |
 | `INPUT(n)` | Reads I/O port `n`, a constant from 0 to 255. Never skipped, even where `AND` / `OR` could stop early. |
@@ -159,6 +160,25 @@ IF FLAGS AND 80H THEN ...  /* never true: write (FLAGS AND 80H) <> 0 */
 ```
 
 Up to version 0.8.0 any value other than zero was true.
+
+---
+
+## The carry
+
+```plm
+LO = LO + N;  HI = HI PLUS 0;             /* PLUS and MINUS add the carry */
+D1 = DEC(D1 + 1);  D2 = DEC(D2 PLUS 0);   /* four decimal digits */
+V = SHR(V, 1);  IF CARRY THEN ...         /* the bit shifted out */
+LO = SHL(LO, 1);  HI = SCL(HI, 1);        /* SCL and SCR shift it in */
+```
+
+`CARRY` is `0FFH` or `0`. It is the carry of the last `+`, `-`, `PLUS`, `MINUS`, `DEC`, shift or rotation that ran, in the order the program is written, also across loops and calls. If both operands are bytes it is that of 8 bits. These do not change it:
+
+- comparisons, `AND` / `OR` / `XOR` / `NOT`, `*`, `/`, `MOD`, and the counting of a `DO` loop;
+- anything inside an index, and sums of constants;
+- a shift by 0.
+
+Intel's compiler shows the flag of the machine instead, so there it depends on the instructions the compiler happens to choose. Used right after a single operation, the carry should be the same in both. Only an operation whose carry is used later saves it, so other code stays as fast as it was. A use with no such operation before it, or only one in an external routine, is an error.
 
 ---
 
@@ -349,6 +369,7 @@ plm-80/
 │  ├─ sema.ts       # scopes, resolution, typing
 │  ├─ codegen.ts    # AST + Resolution -> asm8 text
 │  ├─ peephole.ts   # clean-up of the instruction stream
+│  ├─ carry.ts      # which operations have to save the carry
 │  ├─ usage.ts      # which variables a loop and its callees touch
 │  └─ cli.ts        # argument parsing + stage selection
 ├─ test/
@@ -395,8 +416,7 @@ Rough ordering, highest leverage first within each group.
 1. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
 2. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
 3. **The gaps** listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
-4. **Remaining built-ins.** Shifts through carry and the CPU flags.
-5. **Multi-module builds.** Several files at once, with `EXTERNAL` checked against `PUBLIC`.
+4. **Multi-module builds.** Several files at once, with `EXTERNAL` checked against `PUBLIC`.
 
 ### Tooling and quality
 

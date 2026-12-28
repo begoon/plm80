@@ -86,3 +86,11 @@ test("WORD can be defined, in the DECLARE that defines LITERALLY", () => {
     const out = pp("DECLARE LIT LITERALLY 'LITERALLY', WORD LIT 'ADDRESS', X WORD;");
     expect(out.map((t) => t.text).join(" ").trim()).toBe("DECLARE X ADDRESS ;");
 });
+
+test("a macro is known only in the block that declares it", () => {
+    const texts = (src: string): string => pp(src).map((t) => t.text).join(" ").trim();
+    expect(texts("P: PROCEDURE; DECLARE M LITERALLY '20'; A = M; DO; B = M; END; C = M; END P; DECLARE M BYTE; M = 1;"))
+        .toBe("P : PROCEDURE ; A = 20 ; DO ; B = 20 ; END ; C = 20 ; END P ; DECLARE M BYTE ; M = 1 ;");
+    expect(texts("DECLARE M LITERALLY '1', EVER LITERALLY 'WHILE 1'; DO EVER; DECLARE M LITERALLY '2'; A = M; END; A = M;"))
+        .toBe("DO WHILE 1 ; A = 2 ; END ; A = 1 ;");
+});

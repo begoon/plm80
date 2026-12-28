@@ -1416,13 +1416,23 @@ function isIdent(c) {
 
 // src/preprocess.ts
 function preprocess(tokens) {
-  const macros = new Map;
+  let macros = new Map;
+  const around = [];
   const out = [];
+  const block = (t) => {
+    if (isKw(t, "DO") || isKw(t, "PROCEDURE")) {
+      around.push(macros);
+      macros = new Map(macros);
+    }
+    if (isKw(t, "END"))
+      macros = around.pop() ?? macros;
+  };
   let inDeclare = false, lead = null, written = 0, depth = 0;
   for (let i = 0;i < tokens.length; i++) {
     const expanded = expand(tokens[i], macros, new Set);
     if (!inDeclare) {
       const last = expanded.at(-1);
+      expanded.forEach(block);
       if (!isKw(last, "DECLARE")) {
         out.push(...expanded);
         continue;
@@ -1764,7 +1774,11 @@ class Parser {
     if (!this.isKw("BASED"))
       return { name: text, pos };
     this.eatKw("BASED");
-    return { name: text, based: this.eatIdent().text, pos };
+    const based = this.eatIdent().text;
+    if (!this.isPunct("."))
+      return { name: text, based, pos };
+    this.eatPunct(".");
+    return { name: text, based, basedMember: this.eatIdent().text, pos };
   }
   declaration(out, kw) {
     const names = [];
@@ -1841,6 +1855,8 @@ class Parser {
       }
       if (n.based !== undefined)
         base.based = n.based;
+      if (n.basedMember !== undefined)
+        base.basedMember = n.basedMember;
       out.push(base);
     }
   }
@@ -1848,6 +1864,8 @@ class Parser {
     const values = [];
     do {
       this.eatPunct(values.length === 0 ? "(" : ",");
+      if (values.length > 0 && this.isPunct(")"))
+        break;
       const t = this.at();
       if (t.kind === "string" && (this.isPunct(",", 1) || this.isPunct(")", 1))) {
         this.i++;
@@ -2233,7 +2251,7 @@ class Parser {
   }
   addExpr() {
     let lhs = this.mulExpr();
-    while (this.isPunct("+") || this.isPunct("-")) {
+    while (this.isPunct("+") || this.isPunct("-") || this.isKw("PLUS") || this.isKw("MINUS")) {
       const op = this.at().text;
       const pos = this.at().pos;
       this.i++;
@@ -2427,6 +2445,7 @@ function analyze(program) {
     predeclared: new Map,
     constOf: new Map,
     baseOf: new Map,
+    baseOffset: new Map,
     leaves: new Set,
     unwinds: new Map,
     stackOf: new Map,
@@ -2682,6 +2701,16 @@ class Analyzer {
     const base = scope.lookup(d.based);
     if (!base)
       throw new SemaError(`undefined base '${d.based}' of '${d.name}'`, d.pos);
+    if (d.basedMember !== undefined) {
+      const type = base.kind === "var" && base.decl.based === undefined ? base.decl.type : undefined;
+      const member = type?.kind === "struct" && type.count === undefined ? type.members.find((m) => m.name === d.basedMember) : undefined;
+      if (member?.type.kind !== "address" && member?.type.kind !== "word") {
+        throw new SemaError(`base '${d.based}.${d.basedMember}' of '${d.name}' must be an ADDRESS member of a STRUCTURE that is not BASED or an array`, d.pos);
+      }
+      this.res.baseOf.set(d, base);
+      this.res.baseOffset.set(d, member.offset);
+      return;
+    }
     const isPointer = (base.kind === "var" || base.kind === "param") && (base.decl.type.kind === "address" || base.decl.type.kind === "word") && base.decl.based === undefined;
     if (!isPointer) {
       throw new SemaError(`base '${d.based}' of '${d.name}' must be an ADDRESS variable that is not BASED itself`, d.pos);
@@ -2932,6 +2961,13 @@ class Analyzer {
     }
   }
   predeclaredFunction(e, scope) {
+    if (e.name === "SCL" || e.name === "SCR") {
+      this.checkArgCount(e, 2);
+      for (const a of e.args)
+        this.typeExpr(a, scope);
+      this.res.predeclared.set(e, e.name);
+      return { kind: this.res.typeOf.get(e.args[0])?.kind === "byte" ? "byte" : "word" };
+    }
     if (!["DEC", "DOUBLE", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name))
       return null;
     this.checkArgCount(e, 1);
@@ -3004,6 +3040,13 @@ class Analyzer {
         if (!sym && e.name === "STACKPTR") {
           this.res.predeclared.set(e, "STACKPTR");
           return { kind: "address" };
+        }
+        if (!sym && e.name === "CARRY") {
+          this.res.predeclared.set(e, "CARRY");
+          return { kind: "byte" };
+        }
+        if (!sym && ["ZERO", "SIGN", "PARITY"].includes(e.name)) {
+          throw new SemaError(`the flag ${e.name} is not supported; test the value itself`, e.pos);
         }
         if (!sym)
           throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
@@ -3975,8 +4018,270 @@ class Usage {
   }
 }
 
+// src/carry.ts
+var USES = new Set(["CARRY", "SCL", "SCR"]);
+
+class CarryFlow {
+  res;
+  isConst;
+  isZero;
+  saves = new Set;
+  blind = new Set;
+  last = new Set;
+  owner = null;
+  changed = false;
+  atLabel = new Map;
+  atEntry = new Map;
+  atExit = new Map;
+  constructor(program, res, isConst, isZero) {
+    this.res = res;
+    this.isConst = isConst;
+    this.isZero = isZero;
+    if (![...nodes(program)].some((n) => this.uses(n)))
+      return;
+    do {
+      this.changed = false;
+      this.blind.clear();
+      this.owner = null;
+      this.last = new Set;
+      this.items(program.items);
+      for (const proc of res.procs) {
+        this.owner = proc;
+        this.last = new Set(this.atEntry.get(proc));
+        this.items(proc.body);
+        this.join(this.atExit, proc);
+      }
+    } while (this.changed);
+  }
+  uses(e) {
+    return USES.has(this.res.predeclared.get(e) ?? "") || e.kind === "bin" && (e.op === "PLUS" || e.op === "MINUS");
+  }
+  join(map, key) {
+    let known = map.get(key);
+    if (!known)
+      map.set(key, known = new Set);
+    const before = known.size;
+    for (const e of this.last)
+      known.add(e);
+    if (known.size !== before)
+      this.changed = true;
+  }
+  either(one, other) {
+    this.last = new Set([...one, ...other]);
+  }
+  use(e) {
+    if (this.last.size === 0)
+      this.blind.add(e);
+    else
+      this.blind.delete(e);
+    for (const op of this.last)
+      this.saves.add(op);
+  }
+  items(items) {
+    for (const it of items)
+      this.item(it);
+  }
+  loop(head, body) {
+    for (let start = this.last;; ) {
+      this.last = new Set(start);
+      head();
+      const end = this.last;
+      body();
+      const again = new Set([...start, ...this.last]);
+      if (again.size === start.size) {
+        this.last = end;
+        return;
+      }
+      start = again;
+    }
+  }
+  item(s) {
+    switch (s.kind) {
+      case "assign":
+        this.expr(s.value);
+        for (const t of s.targets)
+          this.target(t);
+        return;
+      case "if": {
+        this.expr(s.cond);
+        const after = this.last;
+        this.last = new Set(after);
+        this.item(s.then);
+        const then = this.last;
+        this.last = new Set(after);
+        if (s.else)
+          this.item(s.else);
+        this.either(then, this.last);
+        return;
+      }
+      case "do":
+        this.items(s.body);
+        return;
+      case "while":
+        this.loop(() => this.expr(s.cond), () => this.items(s.body));
+        return;
+      case "iter":
+        this.expr(s.from);
+        this.loop(() => this.expr(s.to), () => {
+          this.items(s.body);
+          if (s.step)
+            this.expr(s.step);
+        });
+        return;
+      case "case": {
+        this.expr(s.selector);
+        const start = this.last, ends = new Set(start);
+        for (const c of s.cases) {
+          this.last = new Set(start);
+          this.item(c);
+          for (const e of this.last)
+            ends.add(e);
+        }
+        this.last = ends;
+        return;
+      }
+      case "call": {
+        for (const a of s.args)
+          this.expr(a);
+        const sym = this.res.symOf.get(s);
+        if (sym?.kind === "proc")
+          this.call([sym.proc]);
+        else if (this.res.callsAddress.has(s))
+          this.call([...this.res.byAddress]);
+        return;
+      }
+      case "return":
+        if (s.value)
+          this.expr(s.value);
+        if (this.owner)
+          this.join(this.atExit, this.owner);
+        this.last = new Set;
+        return;
+      case "label": {
+        const scope = this.owner ? this.res.scopeOf.get(this.owner) : this.res.global;
+        const sym = scope.lookupLocal(s.name);
+        if (sym && !s.linkage)
+          this.either(this.last, this.atLabel.get(sym) ?? new Set);
+        return;
+      }
+      case "goto": {
+        const sym = this.res.symOf.get(s);
+        if (sym?.kind === "label")
+          this.join(this.atLabel, sym);
+        this.last = new Set;
+        return;
+      }
+    }
+  }
+  call(procs) {
+    const before = this.last, after = new Set;
+    for (const p of procs) {
+      if (isElsewhere(p))
+        continue;
+      this.last = before;
+      this.join(this.atEntry, p);
+      for (const e of this.atExit.get(p) ?? [])
+        after.add(e);
+    }
+    this.last = after;
+  }
+  target(t) {
+    if (t.kind === "index")
+      this.expr(t.index, false);
+    if (t.kind === "member") {
+      for (const i of [t.index, t.memberIndex])
+        if (i)
+          this.expr(i, false);
+    }
+  }
+  expr(e, counts = true) {
+    if (this.res.constOf.has(e) || this.isConst(e))
+      return;
+    const done = () => {
+      if (counts)
+        this.last = new Set([e]);
+    };
+    switch (e.kind) {
+      case "num":
+      case "str":
+      case "list":
+        return;
+      case "addrOf":
+        if (e.target)
+          this.target(e.target);
+        return;
+      case "index":
+      case "member":
+        this.target(e);
+        return;
+      case "un":
+        this.expr(e.arg, counts);
+        return;
+      case "embed":
+        this.expr(e.value, counts);
+        this.target(e.target);
+        return;
+      case "ref":
+      case "call": {
+        const sym = this.res.symOf.get(e), args = e.kind === "call" ? e.args : [];
+        if (sym && sym.kind !== "proc") {
+          for (const a of args)
+            this.expr(a, false);
+          return;
+        }
+        const known = this.res.predeclared.get(e);
+        const sum = known === "DEC" ? args[0] : null;
+        if (sum?.kind === "bin" && (sum.op === "+" || sum.op === "PLUS")) {
+          this.expr(sum.lhs, counts);
+          this.expr(sum.rhs, counts);
+          if (sum.op === "PLUS")
+            this.use(sum);
+        } else
+          for (const a of args)
+            this.expr(a, counts);
+        if (this.uses(e))
+          this.use(e);
+        if (known === "DEC")
+          done();
+        if ((known === "SCL" || known === "SCR") && !this.isZero(args[1])) {
+          const before = this.last;
+          done();
+          if (!this.isConst(args[1]))
+            this.either(before, this.last);
+        }
+        if (sym)
+          this.call([sym.proc]);
+        return;
+      }
+      case "bin": {
+        this.expr(e.lhs, counts);
+        this.expr(e.rhs, counts);
+        if (this.uses(e))
+          this.use(e);
+        if (["+", "-", "PLUS", "MINUS"].includes(e.op))
+          done();
+        return;
+      }
+      case "builtin": {
+        for (const a of e.args)
+          this.expr(a, counts);
+        if (e.name === "LOW" || e.name === "HIGH")
+          return;
+        if (this.isZero(e.args[1]))
+          return;
+        const before = this.last;
+        done();
+        if (!this.isConst(e.args[1]))
+          this.either(before, this.last);
+        return;
+      }
+    }
+  }
+}
+
 // src/codegen.ts
 var STACK_SLOT = "rt_sp";
+var CARRY_SLOT = "rt_carry";
 
 class CodegenError extends Error {
   pos;
@@ -4003,6 +4308,7 @@ class Codegen {
   usedRuntime = new Set;
   labels;
   usage;
+  carry;
   shared;
   reg = null;
   loopRegs = new Map;
@@ -4026,6 +4332,8 @@ class Codegen {
     if (this.interrupts().length > 0)
       for (const base of this.overlaid)
         this.shared.add(base);
+    const isConst = (e) => this.fold(e, "word") !== null || ![...nodes(e)].some((n) => n.kind === "list") && this.constText(e, "word") !== null;
+    this.carry = new CarryFlow(program, res, isConst, (e) => this.fold(e, "byte") === 0);
   }
   run() {
     const origin = this.opts.origin ?? this.program.origin ?? 256;
@@ -4235,11 +4543,20 @@ class Codegen {
     const body = this.out;
     this.out = out;
     this.interruptEnd = null;
-    const saved = usedPairs(body);
+    const keepCarry = this.carry.saves.size > 0;
+    const saved = keepCarry ? ["psw", "b", "d", "h"] : usedPairs(body);
     for (const pair of saved)
       this.ins("push", pair);
+    if (keepCarry) {
+      this.ins("lda", CARRY_SLOT);
+      this.ins("push", "psw");
+    }
     out.push(...body);
     this.label(end);
+    if (keepCarry) {
+      this.ins("pop", "psw");
+      this.ins("sta", CARRY_SLOT);
+    }
     for (const pair of saved.reverse())
       this.ins("pop", pair);
     this.ins("ei");
@@ -4317,6 +4634,8 @@ class Codegen {
         emitDecl(d);
     if (this.stackSlot)
       this.text(`${STACK_SLOT}: ds 2`);
+    if (this.carry.saves.size > 0)
+      this.text(`${CARRY_SLOT}: ds 1`);
     const { memory } = this.res;
     for (const sym of this.res.symOf.values()) {
       if (sym.kind === "var" && sym.decl === memory) {
@@ -4653,7 +4972,7 @@ class Codegen {
     }
   }
   smallStep(t, value, width) {
-    if (value.kind !== "bin" || value.op !== "+" && value.op !== "-")
+    if (value.kind !== "bin" || value.op !== "+" && value.op !== "-" || this.carry.saves.has(value))
       return 0;
     let n = this.fold(value.rhs, width), other = value.lhs;
     if (n === null && value.op === "+") {
@@ -5158,7 +5477,12 @@ class Codegen {
       this.ins("pop", "b");
   }
   emitDecimal(sum) {
-    if (sum.kind !== "bin" || sum.op !== "+") {
+    if (sum.kind === "bin" && sum.op === "PLUS") {
+      this.checkCarry(sum);
+      this.carryOperands(sum, "byte");
+      this.loadCarry();
+      this.ins("adc", "e");
+    } else if (sum.kind !== "bin" || sum.op !== "+") {
       this.evalExpr(sum, "byte");
       this.ins("ora", "a");
     } else {
@@ -5441,6 +5765,8 @@ class Codegen {
   hasCall(e, target) {
     if (this.res.constOf.has(e))
       return false;
+    if (!target && (this.carry.saves.has(e) || this.carry.uses(e)))
+      return true;
     switch (e.kind) {
       case "num":
       case "str":
@@ -5564,6 +5890,14 @@ class Codegen {
         this.ins("lxi", "h", text);
       return;
     }
+    if (e.kind === "bin" && (this.carry.saves.has(e) || this.carry.uses(e))) {
+      this.emitCarrySum(e, want);
+      return;
+    }
+    if (e.kind === "builtin" && this.carry.saves.has(e)) {
+      this.emitCarryShift(e, e.name, want);
+      return;
+    }
     const place = this.place(e);
     if (place) {
       if (want === "byte")
@@ -5611,10 +5945,23 @@ class Codegen {
           this.convert("word", want);
           return;
         }
+        if (predeclared === "CARRY") {
+          this.checkCarry(e);
+          this.ins("lda", CARRY_SLOT);
+          this.convert("byte", want);
+          return;
+        }
+        if (e.kind === "call" && (predeclared === "SCL" || predeclared === "SCR")) {
+          this.checkCarry(e);
+          this.emitCarryShift(e, predeclared, want);
+          return;
+        }
         if (e.kind === "call" && predeclared) {
-          if (predeclared === "DEC")
+          if (predeclared === "DEC") {
             this.emitDecimal(e.args[0]);
-          else
+            if (this.carry.saves.has(e))
+              this.saveCarry();
+          } else
             this.ins("in", this.portNumber(e.name, e.args[0]));
           this.convert("byte", want);
           return;
@@ -5677,7 +6024,7 @@ class Codegen {
     const label = this.labels.ofDecl(at.decl);
     if (terms.length === 0) {
       if (pointer) {
-        this.loadPointer(pointer);
+        this.loadPointer(pointer, at.decl);
         this.addConst(fixed, "word");
       } else
         this.ins("lxi", "h", offset(label, fixed));
@@ -5688,7 +6035,7 @@ class Codegen {
     const near = distance !== null && distance <= 3;
     if (terms.length === 1 && terms[0].unit === 1 && this.pairOf(terms[0].index) && !near) {
       if (pointer)
-        this.loadPointer(pointer);
+        this.loadPointer(pointer, at.decl);
       else
         this.ins("lxi", "h", offset(label, fixed));
       this.ins("dad", "b");
@@ -5716,7 +6063,7 @@ class Codegen {
         this.ins("dad", "b");
       else {
         this.ins("xchg");
-        this.loadPointer(pointer);
+        this.loadPointer(pointer, at.decl);
         this.ins("dad", "d");
       }
       this.addConst(fixed, "word");
@@ -5729,11 +6076,11 @@ class Codegen {
     this.ins("lxi", "d", offset(label, fixed));
     this.ins("dad", "d");
   }
-  loadPointer(pointer) {
+  loadPointer(pointer, based) {
     if (this.isRegSym(pointer))
       this.fromReg("word");
     else
-      this.ins("lhld", this.labels.ofSym(pointer));
+      this.ins("lhld", offset(this.labels.ofSym(pointer), this.res.baseOffset.get(based) ?? 0));
   }
   splitIndex(index) {
     const c = this.fold(index, "word");
@@ -5775,6 +6122,99 @@ class Codegen {
         this.ins("mov", r, "a");
       }
     }
+  }
+  checkCarry(use) {
+    if (!this.carry.blind.has(use))
+      return;
+    throw new CodegenError(`the carry flag is not known here: no addition, subtraction or shift in this file comes before`, use.pos);
+  }
+  saveCarry() {
+    this.ins("push", "psw");
+    this.ins("sbb", "a");
+    this.ins("sta", CARRY_SLOT);
+    this.ins("pop", "psw");
+  }
+  loadCarry() {
+    this.ins("mov", "d", "a");
+    this.ins("lda", CARRY_SLOT);
+    this.ins("ral");
+    this.ins("mov", "a", "d");
+  }
+  carryOperands(e, at) {
+    this.evalExpr(e.lhs, at);
+    this.ins("push", at === "word" ? "h" : "psw");
+    this.evalExpr(e.rhs, at);
+    if (at === "word") {
+      this.ins("xchg");
+      this.ins("pop", "h");
+    } else {
+      this.ins("mov", "e", "a");
+      this.ins("pop", "psw");
+    }
+  }
+  emitCarrySum(e, want) {
+    const width = this.widest(e.lhs, e.rhs), at = want === "word" ? "word" : width;
+    const using = this.carry.uses(e), saving = this.carry.saves.has(e), down = e.op === "-" || e.op === "MINUS";
+    const next = down ? "sbb" : "adc", first = using ? next : down ? "sub" : "add";
+    if (using)
+      this.checkCarry(e);
+    this.carryOperands(e, at);
+    if (at === "byte") {
+      if (using)
+        this.loadCarry();
+      this.ins(first, "e");
+      if (saving)
+        this.saveCarry();
+      return;
+    }
+    if (using) {
+      this.ins("lda", CARRY_SLOT);
+      this.ins("ral");
+    }
+    this.ins("mov", "a", "l");
+    this.ins(first, "e");
+    if (saving && width === "byte")
+      this.saveCarry();
+    this.ins("mov", "l", "a");
+    this.ins("mov", "a", "h");
+    this.ins(next, "d");
+    if (saving && width === "word")
+      this.saveCarry();
+    this.ins("mov", "h", "a");
+    this.convert("word", want);
+  }
+  emitCarryShift(e, name, want) {
+    const [value, count] = e.args;
+    const width = this.widthOf(value), n = this.fold(count, "byte"), pair = width === "word" ? "h" : "psw";
+    if (n !== null && n > (width === "word" ? 16 : 8))
+      throw new CodegenError(`${name} count out of range`, e.pos);
+    this.evalExpr(value, width);
+    if (n === null) {
+      this.ins("push", pair);
+      this.evalExpr(count, "byte");
+      this.ins("mov", "e", "a");
+      this.ins("pop", pair);
+    } else if (n > 0)
+      this.ins("mvi", "e", hex8(n));
+    if (n !== 0) {
+      const loop = this.fresh("shift"), end = this.fresh("shifted");
+      if (n === null) {
+        this.ins("inr", "e");
+        this.ins("dcr", "e");
+        this.ins("jz", end);
+      }
+      if (name === "SCL" || name === "SCR")
+        this.loadCarry();
+      this.label(loop);
+      for (const [op, ...args] of CARRY_STEPS[name][width])
+        this.ins(op, ...args);
+      this.ins("dcr", "e");
+      this.ins("jnz", loop);
+      if (this.carry.saves.has(e))
+        this.saveCarry();
+      this.label(end);
+    }
+    this.convert(width, want);
   }
   emitBinary(e, want) {
     const { op } = e;
@@ -6089,6 +6529,9 @@ class Codegen {
     this.fromReg(this.reg.width);
     this.ins(this.reg.width === "byte" ? "sta" : "shld", label);
   }
+  splits(e) {
+    return this.widthOf(e) === "byte" || [e.lhs, e.rhs].every((side) => this.widthOf(side) === "word" || this.lowByteSuffices(side));
+  }
   condJump(e, target, when) {
     const c = this.fold(e, "byte");
     if (c !== null) {
@@ -6105,7 +6548,7 @@ class Codegen {
       this.condJump(e.arg, target, !when);
       return;
     }
-    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && !this.hasCall(e.rhs) && !this.readsPort(e.rhs)) {
+    if (e.kind === "bin" && (e.op === "AND" || e.op === "OR") && !this.hasCall(e.rhs) && !this.readsPort(e.rhs) && this.splits(e)) {
       if (e.op === "OR" === when) {
         this.condJump(e.lhs, target, when);
         this.condJump(e.rhs, target, when);
@@ -6412,6 +6855,23 @@ var MIRRORED = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
 var BYTE_OPS = { "+": "add", "-": "sub", AND: "ana", OR: "ora", XOR: "xra" };
 var BYTE_HELPERS = { "*": "rt_mul8", "/": "rt_div8", MOD: "rt_mod8" };
 var WORD_HELPERS = { "*": "rt_mul16", "/": "rt_div16", MOD: "rt_mod16" };
+var CARRY_STEPS = {
+  SHL: { byte: [["add", "a"]], word: [["dad", "h"]] },
+  SHR: {
+    byte: [["ora", "a"], ["rar"]],
+    word: [["mov", "a", "h"], ["ora", "a"], ["rar"], ["mov", "h", "a"], ["mov", "a", "l"], ["rar"], ["mov", "l", "a"]]
+  },
+  ROL: {
+    byte: [["rlc"]],
+    word: [["mov", "a", "h"], ["rlc"], ["mov", "a", "l"], ["ral"], ["mov", "l", "a"], ["mov", "a", "h"], ["ral"], ["mov", "h", "a"]]
+  },
+  ROR: {
+    byte: [["rrc"]],
+    word: [["mov", "a", "l"], ["rrc"], ["mov", "a", "h"], ["rar"], ["mov", "h", "a"], ["mov", "a", "l"], ["rar"], ["mov", "l", "a"]]
+  },
+  SCL: { byte: [["ral"]], word: [["mov", "a", "l"], ["ral"], ["mov", "l", "a"], ["mov", "a", "h"], ["ral"], ["mov", "h", "a"]] },
+  SCR: { byte: [["rar"]], word: [["mov", "a", "h"], ["rar"], ["mov", "h", "a"], ["mov", "a", "l"], ["rar"], ["mov", "l", "a"]] }
+};
 function usedPairs(code) {
   const pairs = ["psw", "b", "d", "h"];
   const used = new Set;
@@ -6482,7 +6942,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 19:09:53";
+var BUILD_TIME = "2026-12-28 19:35:26";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
