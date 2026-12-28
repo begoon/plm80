@@ -1,13 +1,17 @@
 #!/usr/bin/env node
+import { readdirSync, readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { tokenize } from "./lexer.ts";
+import { ControlError, type Included } from "./controls.ts";
 import { preprocess } from "./preprocess.ts";
 import { parse, ParseError } from "./parser.ts";
 import { analyze, SemaError } from "./sema.ts";
+import { where } from "./token.ts";
 import { generate, CodegenError, type CodegenOptions } from "./codegen.ts";
 
 function usage(): never {
-    console.error("usage: plm80 <input.plm> [-o <out.asm>] [--tokens] [--ast] [--check] [--org <hex>] [--stack <hex>] [--no-vectors]");
+    console.error("usage: plm80 <input.plm> [-o <out.asm>] [--tokens] [--ast] [--check] [--org <hex>] [--stack <hex>] [--no-vectors] [--set <name>[=<n>]]");
     process.exit(2);
 }
 
@@ -27,6 +31,7 @@ let checkOnly = false;
 let origin: number | undefined;
 let stack: number | undefined;
 let vectors = true;
+const set: Record<string, number> = {};
 
 for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
@@ -37,6 +42,11 @@ for (let i = 0; i < argv.length; i++) {
     else if (a === "--org") { const v = argv[++i]; if (!v) usage(); origin = parseAddr(v); }
     else if (a === "--stack") { const v = argv[++i]; if (!v) usage(); stack = parseAddr(v); }
     else if (a === "--no-vectors") { vectors = false; }
+    else if (a === "--set") {
+        const m = /^([A-Za-z][\w$]*)(?:=(\d+))?$/.exec(argv[++i] ?? "");
+        if (!m) usage();
+        set[m[1]!] = m[2] === undefined ? 0xff : Number(m[2]);
+    }
     else if (a.startsWith("-")) { console.error(`unknown flag: ${a}`); usage(); }
     else { input = a; }
 }
@@ -44,16 +54,24 @@ for (let i = 0; i < argv.length; i++) {
 if (!input) usage();
 
 const source = await readFile(input, "utf8");
-const tokens = preprocess(tokenize(source));
 
-if (dumpTokens) {
-    for (const t of tokens) {
-        console.log(`${t.pos.line}:${t.pos.col}\t${t.kind}\t${t.text}`);
-    }
-    process.exit(0);
+// A file next to the one that includes it.  CP/M had only capitals, so old
+// sources do not care how a name is written.
+function include(name: string, from: string | undefined): Included | null {
+    const folder = dirname(from ?? input!);
+    const names = readdirSync(folder);
+    const found = names.find((n) => n === name) ?? names.find((n) => n.toLowerCase() === name.toLowerCase());
+    if (found === undefined) return null;
+    const path = join(folder, found);
+    return { name: path, text: readFileSync(path, "utf8") };
 }
 
 try {
+    const tokens = preprocess(tokenize(source, { include, set }));
+    if (dumpTokens) {
+        for (const t of tokens) console.log(`${where(t.pos)}\t${t.kind}\t${t.text}`);
+        process.exit(0);
+    }
     const ast = parse(tokens);
     if (dumpAst) {
         console.log(JSON.stringify(ast, null, 2));
@@ -69,8 +87,8 @@ try {
     await writeFile(output, asm);
     process.exit(0);
 } catch (e) {
-    if (e instanceof ParseError || e instanceof SemaError || e instanceof CodegenError) {
-        console.error(`${input}:${e.message}`);
+    if (e instanceof ControlError || e instanceof ParseError || e instanceof SemaError || e instanceof CodegenError) {
+        console.error(e.pos.file === undefined ? `${input}:${e.message}` : e.message);
         process.exit(1);
     }
     throw e;

@@ -251,7 +251,7 @@ test("names of a block are known only in it", () => {
     expect(() => run(`DO; P: PROCEDURE; END P; CALL P; END; CALL P;`)).toThrow(/undefined/);
     expect(() => run(`DO; DECLARE A BYTE; DECLARE A BYTE; END;`)).toThrow(/duplicate declaration of 'A'/);
     expect(() => run(`P: PROCEDURE REENTRANT; DO; DECLARE A BYTE INITIAL (1); A = 1; END; END P;`)).toThrow(/cannot have INITIAL in REENTRANT/);
-    expect(() => run(`P: PROCEDURE (A); DECLARE A BYTE DATA (1); END P;`)).toThrow(/parameter 'A' cannot have AT, INITIAL or DATA/);
+    expect(() => run(`P: PROCEDURE (A); DECLARE A BYTE DATA (1); END P;`)).toThrow(/parameter 'A' cannot have AT, INITIAL, DATA, PUBLIC or EXTERNAL/);
 });
 
 test("GO TO may leave a nested procedure only for the main program", () => {
@@ -268,4 +268,11 @@ test("GO TO an address: where it cannot work", () => {
 test("only arrays and BASED variables take an index", () => {
     run(`DECLARE P ADDRESS, B BASED P BYTE; B(1) = B(2);`);
     expect(() => run(`DECLARE B BYTE; B(1) = 2;`)).toThrow(/'B' is not an array/);
+});
+
+test("a PUBLIC procedure may be running when an interrupt calls it", () => {
+    const src = (linkage: string): string => `DECLARE V BYTE; P: PROCEDURE (X) ${linkage}; DECLARE X BYTE; V = X; END P;
+        H: PROCEDURE INTERRUPT 1; CALL P(1); END H; V = 0;`;
+    expect(() => run(src(""))).not.toThrow();
+    expect(() => run(src("PUBLIC"))).toThrow(/both inside and outside an interrupt/);
 });

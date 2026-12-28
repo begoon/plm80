@@ -1,14 +1,28 @@
+import { ControlError, readControls, Switches, withoutDrive, type Control, type ControlOptions } from "./controls.ts";
 import { KEYWORDS, type Keyword, type Pos, type Token } from "./token.ts";
 
 const KEYWORD_SET = new Set<string>(KEYWORDS);
 
-export function tokenize(source: string): Token[] {
+const MAX_INCLUDES = 20;
+
+export function tokenize(source: string, opts: ControlOptions = {}): Token[] {
+    return scan(source, { opts, switches: new Switches(opts.set) }, []);
+}
+
+// The replacement text of a LITERALLY, where `$` has no special meaning.
+export function tokenizeText(source: string): Token[] { return scan(source, null, []); }
+
+type Controls = { opts: ControlOptions; switches: Switches };
+
+// `files` are the included files being read, the current one last.
+function scan(source: string, controls: Controls | null, files: string[]): Token[] {
+    const file = files.at(-1);
     const tokens: Token[] = [];
     let i = 0;
     let line = 1;
     let col = 1;
 
-    const here = (): Pos => ({ line, col, offset: i });
+    const here = (): Pos => ({ line, col, offset: i, ...(file !== undefined ? { file } : {}) });
 
     const advance = (n = 1): void => {
         for (let k = 0; k < n; k++) {
@@ -18,8 +32,61 @@ export function tokenize(source: string): Token[] {
         }
     };
 
+    // One for each open $IF: is its present branch read, and was any so far?
+    const branches: { read: boolean; taken: boolean; pos: Pos }[] = [];
+    const skipLine = (): string => {
+        const end = source.indexOf("\n", i), text = source.slice(i, end < 0 ? source.length : end);
+        advance(text.length);
+        return text;
+    };
+
+    const control = ({ name, args }: Control, pos: Pos): void => {
+        const { opts, switches } = controls!, now = branches.at(-1);
+        const reading = branches.every((b) => b.read), around = branches.slice(0, -1).every((b) => b.read);
+        const needIf = (): NonNullable<typeof now> => {
+            if (!now) throw new ControlError(`$${name} without $IF`, pos);
+            return now;
+        };
+        switch (name) {
+            case "IF": {
+                const read = reading && switches.test(args, pos);
+                branches.push({ read, taken: read, pos });
+                return;
+            }
+            case "ELSEIF": case "ELSE": {
+                const b = needIf();
+                b.read = around && !b.taken && (name === "ELSE" || switches.test(args, pos));
+                b.taken ||= b.read;
+                return;
+            }
+            case "ENDIF": needIf(); branches.pop(); return;
+        }
+        if (!reading) return;
+        if (name === "SET") switches.set(args, pos);
+        if (name === "RESET") switches.reset(args);
+        if (name === "INCLUDE") {
+            const wanted = withoutDrive(args), found = opts.include?.(wanted, file);
+            if (!found) throw new ControlError(`cannot find the $INCLUDE file '${wanted}'`, pos);
+            if (files.length >= MAX_INCLUDES) throw new ControlError(`too many files including each other`, pos);
+            const inner = scan(found.text, controls, [...files, found.name]);
+            inner.pop();
+            for (const t of inner) tokens.push(t);
+        }
+    };
+
     while (i < source.length) {
         const c = source[i]!;
+
+        if (controls && c === "$" && col === 1) {
+            const pos = here();
+            for (const each of readControls(skipLine().split("\x1a")[0]!.slice(1))) control(each, pos);
+            continue;
+        }
+        if (branches.some((b) => !b.read)) {
+            if (skipLine().includes("\x1a")) break;
+            advance();
+            continue;
+        }
 
         if (c === "\x1a") break;     // the end of a CP/M text file
 
@@ -101,6 +168,8 @@ export function tokenize(source: string): Token[] {
         tokens.push({ kind: "punct", text: c, pos: start });
     }
 
+    const open = branches.at(-1);
+    if (open) throw new ControlError(`$IF without $ENDIF`, open.pos);
     tokens.push({ kind: "eof", text: "", pos: here() });
     return tokens;
 }

@@ -185,3 +185,14 @@ test("END may repeat the name of its DO", () => {
     expect(p("X = 1; L: DO WHILE X; END L;").items).toHaveLength(3);
     expect(() => p("DO; END L;")).toThrow(/END L does not match a DO without a label/);
 });
+
+test("PUBLIC and EXTERNAL", () => {
+    const [a, b, l, m, q] = p(`DECLARE A BYTE PUBLIC AT (5), B ADDRESS INITIAL (1) PUBLIC, L LABEL EXTERNAL, M LABEL PUBLIC, N LABEL;
+        Q: PROCEDURE (X) BYTE EXTERNAL; DECLARE X BYTE; END Q;`).items;
+    expect([a, b, l, m, q].map((x) => (x as Decl).linkage)).toEqual(["public", "public", "external", "public", "external"]);
+    for (const [src, why] of [
+        ["DECLARE A BYTE EXTERNAL INITIAL (1);", /EXTERNAL cannot be combined/], ["DECLARE A BYTE EXTERNAL AT (1);", /EXTERNAL cannot be combined/],
+        ["DECLARE A BYTE PUBLIC AT (1) PUBLIC;", /given twice/], ["Q: PROCEDURE EXTERNAL; X = 1; END Q;", /EXTERNAL must have no statements/],
+        ["Q: PROCEDURE EXTERNAL REENTRANT; END Q;", /EXTERNAL cannot be combined/],
+    ] as const) expect(() => p(src)).toThrow(why);
+});

@@ -81,6 +81,20 @@ The user supplies this shim; the compiler wires the call for them.
 - Reading or writing a `BYTE` or `ADDRESS` variable is a single instruction. Anything longer, such as `X = X + 1` on an `ADDRESS` or updating several variables together, can be interrupted half-way: put it between `DISABLE` and `ENABLE`.
 - External `AT` routines may not expect to be interrupted and called again; the compiler cannot check that.
 
+## `EXTERNAL` procedures
+
+`MON1: PROCEDURE (F, A) EXTERNAL;` works like an `AT` procedure whose address is not known yet. The arguments are in `mon1_f` and `mon1_a`, which the output of this compiler reserves, and the result is expected in `A` or `HL`. The routine itself, labelled `mon1`, comes from elsewhere. For CP/M:
+
+```asm
+mon1: lda  mon1_f
+      mov  c, a
+      lhld mon1_a
+      xchg
+      jmp  5
+```
+
+`REGS(...)` may be added, as for `AT`, and then no memory is involved.
+
 ## `GO TO` an address
 
 `GO TO 5;` inside a procedure jumps to address 5. Before that it loads the procedure's parameters, with their current values, from their slots into the registers where Intel's compiler passes them: the first in `C` or `BC`, the second in `E` or `DE`. This makes the usual CP/M wrapper work. A procedure with more than two parameters can only `GO TO 0`, and an `INTERRUPT` procedure cannot jump to an address at all, because it would not return. `GO TO F;`, where `F` is an `ADDRESS` variable, does the same for the address in it.

@@ -907,3 +907,52 @@ test("GO TO an address in a variable, also one held in a register", () => {
     expect(word(`${go} DO V = .CODE TO .CODE; X = X + 1; GO TO V; END; END P; CALL P(1, 78);`)).toBe(78);
     expect(word(`${go} DO F = .CODE TO .CODE; GO TO F; END; END P; CALL P(1, 79);`)).toBe(79);
 });
+
+describe("GO TO from a procedure into the main program", () => {
+    const loop = `X = 0; L: X = X + 1; IF X < 200 THEN CALL P;`;
+    // The lowest address from 8000h to DFFFh that was written to.
+    const lowest = (src: string, stack?: number): number => {
+        const { mem } = runAsm(compile(src, { origin: 0, ...(stack ? { stack } : {}) }));
+        return 0x8000 + mem.subarray(0x8000, 0xe000).findIndex((b) => b !== 0);
+    };
+    test("does not use up the stack", () => {
+        const src = `DECLARE STK (40) BYTE AT (8000H), X BYTE; P: PROCEDURE; GO TO L; END P;
+            STACKPTR = .STK(LENGTH(STK)); ${loop}`;
+        expect(lowest(src)).toBeGreaterThanOrEqual(0x8020);
+        expect(lowest(`DECLARE X BYTE; P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; END P; ${loop}`, 0x8028)).toBeGreaterThanOrEqual(0x8020);
+    });
+    test("goes back to the stack the main program chose last", () => {
+        const src = (go: string): string => `DECLARE S (20) ADDRESS, S2 (20) ADDRESS; P: PROCEDURE;
+            W = STACKPTR; STACKPTR = .S2(20); STACKPTR = W; ${go} END P; STACKPTR = .S(20); V = 0;
+            L: R = STACKPTR; R = R - .S(20); V = V + 1; IF V < 4 THEN CALL P;`;
+        expect(word(src("GO TO L;"))).toBe(0);
+        expect(word(src("IF V < 9 THEN GO TO L;"))).toBe(0);
+        expect(word(src("STACKPTR = .S2(20); GO TO L;"))).toBe(0);
+    });
+    test("finds the variables a loop kept in registers", () => {
+        expect(word(`P: PROCEDURE; IF W = 7 THEN GO TO L; END P;
+            V, W = 0; DO WHILE 1; V = V + 3; W = W + 1; CALL P; END; L: R = V;`)).toBe(21);
+        expect(word(`P: PROCEDURE; IF W = 7 THEN GO TO L; END P; Z: PROCEDURE; CALL P; END Z;
+            V, W = 0; DO V = 1 TO 50; W = W + 1; CALL Z; END; L: R = V;`)).toBe(7);
+        // The inner loop needs the register, and V must not wait on the stack.
+        expect(word(`DECLARE T (9) BYTE; P: PROCEDURE; IF X = 5 THEN GO TO L; END P;
+            DO V = 3 TO 9; V = V + 0; DO X = 0 TO 8; T(X) = X; T(X) = T(X) + X; CALL P; END; END; L: R = V;`)).toBe(3);
+    });
+});
+
+describe("STACKPTR", () => {
+    test("can be read, set and put back", () => {
+        expect(word(`DECLARE S (20) ADDRESS, OLD ADDRESS; P: PROCEDURE; W = STACKPTR; END P;
+            OLD = STACKPTR; STACKPTR = .S(LENGTH(S)); CALL P; V = STACKPTR;
+            STACKPTR = OLD; R = STACKPTR; R = (V - W) + (V = .S(20)) + (R = OLD);`)).toBe(2 + 255 + 255);
+        expect(word(`DECLARE S (20) ADDRESS; V = .S(10); STACKPTR, W = V; R = STACKPTR - W;`)).toBe(0);
+    });
+    test("keeps loops from leaving things on the stack", () => {
+        expect(word(`DECLARE S (40) ADDRESS, T (9) BYTE; V = 0; DO X = 1 TO 3;
+            DO Y = 1 TO 8; T(Y) = Y; T(Y) = T(Y) + Y; STACKPTR = .S(40); END; V = V + X; END; R = V;`)).toBe(6);
+    });
+    test("is only a name if declared", () => {
+        expect(word(`DECLARE STACKPTR BYTE; STACKPTR = 5; R = STACKPTR;`)).toBe(5);
+        expect(() => word(`R = (STACKPTR := 5);`)).toThrow(/cannot use := with STACKPTR/);
+    });
+});

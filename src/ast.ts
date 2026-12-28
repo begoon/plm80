@@ -17,6 +17,9 @@ export type Member = {
 export type Program = { kind: "program"; items: Item[]; origin?: number; pos: Pos };
 export type Item = Decl | Proc | Stmt;
 
+// Meant for other files, or defined in one.
+export type Linkage = "public" | "external";
+
 export type Decl = {
     kind: "decl";
     name: string;
@@ -25,6 +28,7 @@ export type Decl = {
     data?: boolean;     // DATA: the initial values are constants
     at?: Expr;
     based?: string;     // name of the pointer variable
+    linkage?: Linkage;
     pos: Pos;
 };
 
@@ -38,6 +42,7 @@ export type Proc = {
     regs?: ParamReg[];
     reentrant?: boolean;    // may be called while it is already running
     interrupt?: number;     // 0..7: runs when this interrupt arrives
+    linkage?: Linkage;
     pos: Pos;
 };
 
@@ -78,7 +83,8 @@ export type ReturnStmt = { kind: "return"; value?: Expr; pos: Pos };
 // GO TO a label, or an absolute address, which leaves the program.  The name
 // may also be that of a variable holding such an address.
 export type GotoStmt = { kind: "goto"; label: string; address?: number; pos: Pos };
-export type LabelStmt = { kind: "label"; name: string; pos: Pos };
+// With `linkage` it is not a place in the program but DECLARE ... LABEL PUBLIC or EXTERNAL.
+export type LabelStmt = { kind: "label"; name: string; linkage?: Linkage; pos: Pos };
 export type CpuStmt = { kind: "cpu"; op: "enable" | "disable" | "halt"; pos: Pos };
 export type NullStmt = { kind: "null"; pos: Pos };
 
@@ -141,5 +147,16 @@ export function ownNodes(x: unknown): Generator<Node> { return nodes(x, false); 
 // Does a call of its procedure give this variable a new life?  Not if it is
 // constant, or somewhere else in memory.
 export function isFrameVar(d: Decl): boolean {
-    return d.at === undefined && d.based === undefined && !d.data;
+    return d.at === undefined && d.based === undefined && !d.data && d.linkage !== "external";
+}
+
+// Is the code of the procedure not in this program?
+export function isElsewhere(p: Proc): boolean {
+    return p.at !== undefined || p.linkage === "external";
+}
+
+// A file of nothing but declarations is a library: anything in it may be used
+// from elsewhere.
+export function isLibrary(p: Program): boolean {
+    return p.items.every((it) => it.kind === "decl" || it.kind === "proc" || (it.kind === "label" && it.linkage !== undefined));
 }

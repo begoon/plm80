@@ -183,6 +183,7 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
                 case 0xcd: { cycles += 17; const t = imm16(); push(pc); pc = t; break; }
                 case 0xc9: cycles += 10; pc = pop(); break;
                 case 0xe9: cycles += 5; pc = hl(); break;
+                case 0xf9: sp = hl(); cycles += 5; break;
                 case 0xeb: { cycles += 4; const t = pair(1); setPair(1, hl()); setPair(2, t); break; }
                 case 0xe3: { cycles += 18; const t = rw(sp); ww(sp, hl()); setPair(2, t); break; }
                 default: bad();

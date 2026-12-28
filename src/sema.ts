@@ -1,6 +1,6 @@
-import type { Pos } from "./token.ts";
+import { where, type Pos } from "./token.ts";
 import {
-    isFrameVar, ownNodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type Item, type LValue, type Member,
+    isFrameVar, isLibrary, ownNodes, type AssignStmt, type CallStmt, type CpuStmt, type Decl, type Expr, type GotoStmt, type Item, type LabelStmt, type Linkage, type LValue, type Member,
     type MemberRef, type PlmType, type Proc, type Program, type Stmt,
 } from "./ast.ts";
 
@@ -19,7 +19,7 @@ export type Sym =
     | { kind: "var"; decl: Decl; storage: Storage; proc?: Proc }
     | { kind: "param"; decl: Decl; index: number; proc: Proc }
     | { kind: "proc"; proc: Proc; sig: ProcSig }
-    | { kind: "label"; name: string; pos: Pos };
+    | { kind: "label"; name: string; pos: Pos; linkage?: Linkage };
 
 export type Storage = "global" | "local" | "absolute";
 
@@ -64,27 +64,32 @@ export type Resolution = {
     baseOf: Map<Decl, Sym>;
     // Procedures that jump to an absolute address, passing their parameters on.
     leaves: Set<Proc>;
+    // GO TO statements in procedures that jump into the main program, and the
+    // procedures they are in.
+    unwinds: Map<GotoStmt, Proc>;
+    // Can code of another file jump into this one?
+    publicLabels: boolean;
     // Procedures whose address is taken; they may be called from anywhere.
     addressTaken: Set<Proc>;
     // Procedures that may run inside an interrupt, and those that may run
     // outside; some are in both.
     inInterrupt: Set<Proc>;
     outsideInterrupt: Set<Proc>;
-    // Uses of the predeclared DEC, DOUBLE, INPUT, MOVE, OUTPUT and TIME.
+    // Uses of the predeclared DEC, DOUBLE, INPUT, MOVE, OUTPUT, STACKPTR and TIME.
     predeclared: Map<Expr | LValue | CallStmt, Predeclared>;
     // Values of LENGTH, LAST and SIZE.
     constOf: Map<Expr, number>;
 };
 
 // These names are not reserved: a program may declare its own instead.
-export type Predeclared = "DEC" | "DOUBLE" | "INPUT" | "MOVE" | "OUTPUT" | "TIME";
+export type Predeclared = "DEC" | "DOUBLE" | "INPUT" | "MOVE" | "OUTPUT" | "STACKPTR" | "TIME";
 const PREDECLARED_CALLS = new Map<string, { name: Predeclared; args: number }>([
     ["MOVE", { name: "MOVE", args: 3 }], ["TIME", { name: "TIME", args: 1 }],
 ]);
 
 export class SemaError extends Error {
     constructor(message: string, readonly pos: Pos) {
-        super(`${pos.line}:${pos.col}: ${message}`);
+        super(`${where(pos)}: ${message}`);
     }
 }
 
@@ -111,6 +116,8 @@ export function analyze(program: Program): Resolution {
         constOf: new Map(),
         baseOf: new Map(),
         leaves: new Set(),
+        unwinds: new Map(),
+        publicLabels: false,
         memberOf: new Map(),
     };
     const a = new Analyzer(res);
@@ -151,8 +158,9 @@ class Analyzer {
         reach(inInterrupt, byNumber.values());
         reach(outsideInterrupt, this.res.calls.get(null)?.keys() ?? []);
         reach(outsideInterrupt, [...this.res.addressTaken].filter((q) => q.interrupt === undefined));
+        reach(outsideInterrupt, procs.filter((q) => q.linkage === "public" && q.interrupt === undefined));
         // In a file without a main program anything may be called from elsewhere.
-        if (!p.items.some((it) => it.kind !== "decl" && it.kind !== "proc")) {
+        if (isLibrary(p)) {
             reach(outsideInterrupt, procs.filter((q) => !inInterrupt.has(q)));
         }
 
@@ -247,8 +255,10 @@ class Analyzer {
         if (prev) throw new SemaError(`duplicate declaration of '${d.name}'`, d.pos);
     }
 
-    private defineLabel(name: string, pos: Pos, scope: Scope): void {
-        const existing = scope.define(name, { kind: "label", name, pos });
+    private defineLabel(s: LabelStmt, scope: Scope): void {
+        const { name, pos, linkage } = s;
+        if (linkage === "public") { this.res.publicLabels = true; return; }
+        const existing = scope.define(name, { kind: "label", name, pos, ...(linkage ? { linkage } : {}) });
         if (existing?.kind === "label") throw new SemaError(`duplicate label '${name}'`, pos);
         if (existing) throw new SemaError(`label '${name}' conflicts with existing declaration`, pos);
     }
@@ -257,7 +267,7 @@ class Analyzer {
     // deeply they are nested in DO blocks.
     private hoistLabels(s: Item, scope: Scope): void {
         switch (s.kind) {
-            case "label": this.defineLabel(s.name, s.pos, scope); return;
+            case "label": this.defineLabel(s, scope); return;
             case "if":
                 this.hoistLabels(s.then, scope);
                 if (s.else) this.hoistLabels(s.else, scope);
@@ -298,7 +308,7 @@ class Analyzer {
             own.push(item);
             const idx = proc.params.indexOf(item.name);
             if (idx >= 0) {
-                if (item.at !== undefined || item.initial) throw new SemaError(`parameter '${item.name}' cannot have AT, INITIAL or DATA`, item.pos);
+                if (item.at !== undefined || item.initial || item.linkage) throw new SemaError(`parameter '${item.name}' cannot have AT, INITIAL, DATA, PUBLIC or EXTERNAL`, item.pos);
                 const prev = procScope.define(item.name, {
                     kind: "param", decl: item, index: idx, proc,
                 });
@@ -473,7 +483,10 @@ class Analyzer {
                 }
                 // The main program can do without what is left on the stack, but
                 // an outer procedure still has to find its return address.
-                if (![...this.ownScopes(scope), this.res.global].some((x) => x.lookupLocal(s.label) === sym)) {
+                const own = this.ownScopes(scope).some((x) => x.lookupLocal(s.label) === sym);
+                const inMain = sym.linkage === "external" || this.res.global.lookupLocal(s.label) === sym;
+                if (enclosingProc && inMain) this.res.unwinds.set(s, enclosingProc);
+                else if (!own) {
                     throw new SemaError(`GO TO '${s.label}' would leave '${enclosingProc?.name}' for the procedure around it`, s.pos);
                 }
                 this.res.symOf.set(s, sym);
@@ -499,6 +512,10 @@ class Analyzer {
             this.typeExpr(t.index, scope);
             this.res.predeclared.set(t, "OUTPUT");
             return null;
+        }
+        if (!sym && t.name === "STACKPTR" && t.kind === "ref") {
+            this.res.predeclared.set(t, "STACKPTR");
+            return "address";
         }
         if (!sym) throw new SemaError(`undefined variable '${t.name}'`, t.pos);
         if (sym.kind === "proc") throw new SemaError(`cannot assign to procedure '${t.name}'`, t.pos);
@@ -614,6 +631,10 @@ class Analyzer {
                 return { kind: "string", length: e.value.length };
             case "ref": {
                 const sym = scope.lookup(e.name);
+                if (!sym && e.name === "STACKPTR") {
+                    this.res.predeclared.set(e, "STACKPTR");
+                    return { kind: "address" };
+                }
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
                 this.res.symOf.set(e, sym);
                 if (sym.kind === "label") throw new SemaError(`label '${e.name}' used as value`, e.pos);
@@ -713,7 +734,9 @@ class Analyzer {
             case "embed": {
                 // The value on the right, in at least the size of the target.
                 const target = this.checkTarget(e.target, scope);
-                if (target === null) throw new SemaError(`cannot use := with OUTPUT`, e.pos);
+                if (this.res.predeclared.has(e.target) || target === null) {
+                    throw new SemaError(`cannot use := with ${e.target.name}`, e.pos);
+                }
                 return promote({ kind: target }, this.typeExpr(e.value, scope), e.pos);
             }
             case "un":

@@ -1,4 +1,10 @@
-export type Pos = { line: number; col: number; offset: number };
+// `file` is set for text that came from a $INCLUDE.
+export type Pos = { line: number; col: number; offset: number; file?: string };
+
+// How messages say where: "12:3", or "fcb.lit:12:3" for an included file.
+export function where(pos: Pos): string {
+    return `${pos.file === undefined ? "" : `${pos.file}:`}${pos.line}:${pos.col}`;
+}
 
 export const KEYWORDS = [
     "DECLARE", "PROCEDURE", "END", "IF", "THEN", "ELSE",

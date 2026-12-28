@@ -485,3 +485,59 @@ test("a procedure declared in a loop is not part of its code", () => {
         DO I = 0 TO 8; DO; Q: PROCEDURE; CALL H; END Q; T(I) = 1; END; END; CALL H;`);
     expect(out).toMatch(/inr +c/);
 });
+
+test("EXTERNAL names are left for another file to define", () => {
+    const src = `MON1: PROCEDURE (F, A) EXTERNAL; DECLARE F BYTE, A ADDRESS; END MON1;
+        PUTC: PROCEDURE (C) EXTERNAL REGS(C); DECLARE C BYTE; END PUTC;
+        DECLARE BUFF (128) BYTE EXTERNAL, BOOT LABEL EXTERNAL;
+        CALL MON1(9, .BUFF(3)); CALL PUTC(65); BUFF(1) = 2; GO TO BOOT;`;
+    const out = compile(src);
+    expect(out).toMatch(/^; defined elsewhere: mon1, putc, buff, boot$/m);
+    expect(out).toMatch(/^mon1_f: ds 1$/m);
+    expect(out).not.toMatch(/^(mon1|putc|buff|boot):/m);
+    expect(out).toMatch(/jmp +boot/);
+    expect(() => asm(out)).toThrow(/unknown symbol/);
+    expect(asm(`mon1 equ 5\nputc equ 6\nbuff equ 80h\nboot equ 0\n${out}`).length).toBeGreaterThan(0);
+});
+
+test("an EXTERNAL declared twice is one thing", () => {
+    const out = compile(`
+        P: PROCEDURE; E: PROCEDURE (A) EXTERNAL; DECLARE A BYTE; END E; DECLARE V BYTE EXTERNAL; V = 1; CALL E(1); END P;
+        Q: PROCEDURE; E: PROCEDURE (B) EXTERNAL; DECLARE B BYTE; END E; DECLARE V BYTE EXTERNAL; V = 2; CALL E(2); END Q;
+        CALL P; CALL Q;`);
+    expect(out.match(/^e_\w+: ds/gm)).toEqual(["e_a: ds"]);
+    expect(out.match(/sta +e_a$/gm)).toHaveLength(2);
+    expect(out.match(/sta +v$/gm)).toHaveLength(2);
+});
+
+test("what is PUBLIC is kept and stays in memory", () => {
+    const out = compile(`DECLARE (I, S) BYTE PUBLIC, T (9) BYTE; E: PROCEDURE EXTERNAL; END E;
+        P: PROCEDURE PUBLIC; S = I; END P; Q: PROCEDURE; END Q;
+        DO I = 0 TO 8; T(I) = 1; CALL E; END;`);
+    expect(out).toMatch(/^p:/m);
+    expect(out).not.toMatch(/^q:/m);
+    expect(out).not.toMatch(/inr +c/);
+});
+
+test("an external routine may call what is PUBLIC", () => {
+    const out = (linkage: string): string => compile(`DECLARE (I, N) BYTE, T (9) BYTE; E: PROCEDURE EXTERNAL; END E;
+        P: PROCEDURE ${linkage}; N = I; END P; CALL P; DO I = 0 TO 8; T(I) = 1; T(I) = T(I) + I; CALL E; END;`);
+    expect(out("")).toMatch(/inr +c/);
+    expect(out("PUBLIC")).not.toMatch(/inr +c/);
+});
+
+test("another file may use PUBLIC variables and labels while its procedure runs", () => {
+    const out = (linkage: string, label: string): string => compile(`DECLARE I BYTE ${linkage}, L LABEL ${label}, T (9) BYTE;
+        E: PROCEDURE EXTERNAL; END E; DO I = 0 TO 8; T(I) = 1; T(I) = T(I) + I; CALL E; END; L: ;`);
+    expect(out("", "")).toMatch(/inr +c/);
+    expect(out("PUBLIC", "")).not.toMatch(/inr +c/);
+    expect(out("", "PUBLIC")).not.toMatch(/inr +c/);
+});
+
+test("EXTERNAL variables are read each time and are not part of a frame", () => {
+    const out = compile("DECLARE V ADDRESS EXTERNAL, (A, B) ADDRESS; A = V; B = V;");
+    expect(out.match(/lhld v$/gm)).toHaveLength(2);
+    const pushes = (decl: string): number => compile(`F: PROCEDURE (N) ADDRESS REENTRANT; ${decl} DECLARE N ADDRESS;
+        IF N = 0 THEN RETURN 0; RETURN F(N - 1) + N; END F; DECLARE R ADDRESS; R = F(3);`).match(/push/g)!.length;
+    expect(pushes("DECLARE V ADDRESS EXTERNAL;")).toBe(pushes(""));
+});

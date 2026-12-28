@@ -31,7 +31,8 @@ bun run src/cli.ts docs/examples/foo.plm --org 0 --stack 76CFh -o out.asm
 | File | Role |
 | --- | --- |
 | `src/token.ts` | Token kinds, keyword list, source positions. |
-| `src/lexer.ts` | `tokenize(source) -> Token[]`. Keywords (case-insensitive), identifiers, numeric literals with radix suffixes (`H` `B` `O` `Q` `D`), single-quoted strings with `''` escape, block comments `/* ... */`, compound punctuation (`:=` `<>` `<=` `>=`). |
+| `src/controls.ts` | Control lines: `readControls`, `Switches` (`$SET`, `$IF`), `ControlError`. The lexer runs them; `$INCLUDE` goes through the `include` callback so that `compile()` stays free of file access. |
+| `src/lexer.ts` | `tokenize(source, { include, set }) -> Token[]`; `tokenizeText` for `LITERALLY` bodies. Positions in an included file carry `file`; print them with `where(pos)`. Keywords (case-insensitive), identifiers, numeric literals with radix suffixes (`H` `B` `O` `Q` `D`), single-quoted strings with `''` escape, block comments `/* ... */`, compound punctuation (`:=` `<>` `<=` `>=`). |
 | `src/ast.ts` | Discriminated-union AST types. Top level is a `Program` of `Item = Decl \| Proc \| Stmt`. |
 | `src/parser.ts` | Recursive-descent parser. `parse(tokens) -> Program`. Throws `ParseError` with source position. |
 | `src/sema.ts` | Two-pass analyzer: hoist decls/procs/labels, then walk statements and type expressions. Produces `Resolution { global, scopeOf, symOf, typeOf, sigOf, procs, declsOf }` via maps — **does not rewrite the AST**. Throws `SemaError`. |
@@ -61,6 +62,10 @@ Conditions test bit 0 only (`condJump`), as Intel does; comparisons give 0FFh or
 Scopes: every `DO` with declarations is a `block` scope; procedures nest. Later stages must not look names up again: use `res.symOf` (also set for `call`, `iter` and `goto` statements), `res.procs` (all procedures) and `res.declsOf` (variables by owning procedure, `null` = main, blocks included). Walk code with `ownNodes` to leave out nested procedures. Labels are one namespace per procedure (`hoistLabels`). A module `NAME: DO; ... END NAME;` is unwrapped by `moduleBody` in the parser.
 
 `AT` holds an expression: a number gets an `equ` (`absolute`), part of another variable an alias like `x+1` (`Labels.alias`, `overlaid`), so the peephole pass sees one base label. `DATA` goes first in the data section, outside the frames (`isFrameVar`); `MEMORY` is a label at its end.
+
+`PUBLIC` / `EXTERNAL` are `linkage` on declarations, procedures and `DECLARE ... LABEL` (a `LabelStmt` that is not a place). `isElsewhere(proc)` = `AT` or `EXTERNAL`. External code may call anything `PUBLIC` (`Usage.callsBack`) and jump to `PUBLIC` labels. A file of declarations only is a library (`isLibrary`).
+
+A `GO TO` from a procedure into the main program is in `res.unwinds`: it restores the stack pointer (`planStack`, slot `rt_sp`), and loops that may call such a procedure get no register variable (`LoopUsage.noRegister`). `STACKPTR` is predeclared (`isStackPtr`), without a symbol.
 
 Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` or an address variable (`res.leaves`; `passParams` loads BC/DE from the slots first).
 
@@ -111,6 +116,7 @@ Test files:
 - `test/run.test.ts` — compile, assemble and execute on the bundled 8080 simulator (`test/sim.ts`), then check memory. Milliseconds per case; prefer this for new codegen behaviour.
 - `test/fuzz.test.ts` — random expressions and programs against a reference evaluator. `FUZZ_SEED=n FUZZ_CASES=n` for longer runs; do that after any codegen or peephole change.
 - `test/bench.test.ts` — cycle and size limits; `BENCH=1` prints the figures. Lower the limits when they improve.
+- `test/controls.test.ts` — control lines, includes, positions in included files.
 - `test/peephole.test.ts` — rewrite rules.
 - `test/e2e.test.ts` — compile → assemble → run under rk86 → grep stdout for expected output. ~1.5s per case.
 

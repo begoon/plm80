@@ -1,5 +1,5 @@
 import { asm, AsmError, type Section } from "asm8080";
-import { compile, ParseError, SemaError, CodegenError } from "../src/compile.ts";
+import { compile, ControlError, ParseError, SemaError, CodegenError } from "../src/compile.ts";
 import { BUILD_TIME } from "./build-info.ts";
 
 // The "Example" dropdown is populated from a runtime-loaded manifest.
@@ -307,7 +307,7 @@ function clearError() {
 }
 
 function formatCompileError(e: unknown, file: string): string {
-    if (e instanceof ParseError || e instanceof SemaError || e instanceof CodegenError) {
+    if (e instanceof ControlError || e instanceof ParseError || e instanceof SemaError || e instanceof CodegenError) {
         return `${file}:${e.message}`;
     }
     if (e instanceof AsmError) {

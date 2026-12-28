@@ -260,6 +260,11 @@ const HANDLER = `
     END HANDLER;
     TAKEN = 0; ENABLE;`;
 
+// GO TO from a procedure to a label of the main program: `target` is set where
+// one may be generated, and the jump is an exception here.
+class Escape extends Error {}
+let target: string | null = null, inProc = 0;
+
 let labels = 0;     // for unique GOTO targets
 let readAfter = true;       // whether this program looks at counters after their loops
 const running: { name: string; now(): number }[] = [];      // counters of the enclosing loops
@@ -277,6 +282,18 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         const steps = Array.from({ length: 1 + rand(n) }, () => genStmt(rand, depth - 1, loops));
         return { text: `DO; ${steps.map((s) => s.text).join(" ")} END;`, run: () => steps.forEach((s) => s.run()) };
     };
+    if (target && inProc > 0 && rand(4) === 0) {
+        const c = value();
+        return { text: `IF ${c.text} THEN GO TO ${target};`, run: () => { if (c.eval(8) & 1) throw new Escape(); } };
+    }
+    if (target && loops > 0 && rand(6) === 0) {
+        // A call that may end the loops around it, whatever they keep in registers.
+        const c = value(), name = `IN${labels++}`;
+        return {
+            text: `DO; ${name}: PROCEDURE; IF ${c.text} THEN GO TO ${target}; END ${name}; CALL ${name}; END;`,
+            run: () => { if (c.eval(8) & 1) throw new Escape(); },
+        };
+    }
     if (depth > 0 && rand(10) === 0) {
         // A variable of the block hides the outer one, which must come back.
         const b = pick(["Y", "Z"] as const), v = rand(256), w = rand(65536), inner = block(3);
@@ -285,15 +302,19 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             run: () => {
                 const was = [BYTES[b], WORDS.V] as const;
                 BYTES[b] = v; WORDS.V = w;
-                inner.run();
-                BYTES.X = mask(BYTES.X + BYTES[b], 8); WORDS.U = mask(WORDS.U + WORDS.V, 16);
-                [BYTES[b], WORDS.V] = was;
+                try {
+                    inner.run();
+                    BYTES.X = mask(BYTES.X + BYTES[b], 8); WORDS.U = mask(WORDS.U + WORDS.V, 16);
+                } finally { [BYTES[b], WORDS.V] = was; }
             },
         };
     }
     if (depth > 0 && rand(12) === 0) {
         // A procedure of the block, which sees everything around it.
-        const inner = block(3), between = genStmt(rand, 0, loops), name = `IN${labels++}`;
+        inProc++;
+        const inner = block(3);
+        inProc--;
+        const between = genStmt(rand, 0, loops), name = `IN${labels++}`;
         return {
             text: `DO; ${name}: PROCEDURE; ${inner.text} END ${name}; CALL ${name}; ${between.text} CALL ${name}; END;`,
             run: () => { inner.run(); between.run(); inner.run(); },
@@ -428,7 +449,17 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         ST.splice(0, 4, ...structuredClone(st));
         readAfter = rand(2) === 0;
         embeds = rand(2) === 0;
-        const body = Array.from({ length: 2 + rand(6) }, () => genStmt(rand, 3, 0));
+        const body = Array.from({ length: 2 + rand(6) }, (): Step => {
+            const label = rand(2) === 0 ? `ESC${labels++}` : null;
+            target = label;
+            const s = genStmt(rand, 3, 0);
+            target = null;
+            if (!label) return s;
+            return {
+                text: `${s.text} ${label}: ;`,
+                run: () => { try { s.run(); } catch (e) { if (!(e instanceof Escape)) throw e; } },
+            };
+        });
         embeds = false;
         // Some variables get a second name, used at random in place of the first.
         const aliased = rand(3) === 0, module = rand(4) === 0;

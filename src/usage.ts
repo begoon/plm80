@@ -1,4 +1,4 @@
-import { nodes, ownNodes, type AssignStmt, type CallStmt, type Decl, type EmbedExpr, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
+import { isElsewhere, nodes, ownNodes, type AssignStmt, type CallStmt, type Decl, type EmbedExpr, type Item, type LValue, type Node, type Proc, type Program, type Stmt } from "./ast.ts";
 import { canReach, type Resolution, type Sym } from "./sema.ts";
 
 /*  Which variables a piece of the program reads and writes, including
@@ -6,8 +6,8 @@ import { canReach, type Resolution, type Sym } from "./sema.ts";
     variable in a register for the length of a loop.                     */
 
 export type LoopUsage = {
-    labels: boolean;        // has labels, so it could be entered by a jump
-    exits: boolean;         // has a RETURN or GO TO, so it can be left half-way
+    noRegister: boolean;    // could be entered or left by a jump that knows nothing of registers
+    exits: boolean;         // can be left half-way, or changes the stack pointer
     touched: Set<Decl>;     // by the loop itself
     written: Set<Decl>;     // by the loop itself
     outside: Set<Decl>;     // by the procedures it may call
@@ -73,9 +73,9 @@ export class Usage {
 
     // Only named accesses can reach it, and nothing can change it behind the
     // back of the code using it: not at a fixed address, not pointed at, not
-    // shared with an interrupt.
+    // shared with an interrupt or another file.
     isPrivate(d: Decl): boolean {
-        return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d) &&
+        return d.at === undefined && d.based === undefined && !d.linkage && !this.addressed.has(d) && !this.shared.has(d) &&
             !this.pinned.has(d);
     }
 
@@ -120,14 +120,27 @@ export class Usage {
             }
         }
         const kinds = new Set([...ownNodes(parts)].map((n) => n.kind));
-        return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
+        // A procedure that jumps into the main program ends the loop at the call,
+        // so every variable has to be in memory by then.  Labels let jumps in.
+        const lost = [...called].some((c) => this.unwinds(c));
+        const setsStack = [...ownNodes(parts)].some((n) => n.kind === "assign" &&
+            (n as AssignStmt).targets.some((t) => this.res.predeclared.get(t) === "STACKPTR"));
+        const exits = kinds.has("goto") || kinds.has("return") || setsStack;
+        return { noRegister: lost || kinds.has("label"), exits, touched, written, outside };
+    }
+
+    // May a call of `from` end in a GO TO into the main program?
+    private unwinds(from: Proc): boolean {
+        const { unwinds, publicLabels } = this.res;
+        return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) ||
+            (publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p)));
     }
 
     // Can `from` get to `to` through an external routine?  Such a routine may
-    // call any procedure whose address is taken.
+    // call any procedure whose address is taken or that is PUBLIC.
     private callsBack(from: Proc, to: Proc): boolean {
-        const external = [...this.byProc.keys()].some((p) => (p.at !== undefined || this.res.leaves.has(p)) && canReach(this.res, from, p));
-        return external && [...this.res.addressTaken].some((p) => canReach(this.res, p, to));
+        const external = [...this.byProc.keys()].some((p) => (isElsewhere(p) || this.res.leaves.has(p)) && canReach(this.res, from, p));
+        return external && [...this.res.addressTaken, ...this.res.procs.filter((p) => p.linkage === "public")].some((p) => canReach(this.res, p, to));
     }
 
     private direct(items: unknown): { touched: Set<Decl>; written: Set<Decl>; called: Set<Proc> } {

@@ -77,21 +77,23 @@ limit, and 11 differ:
 
 # Further work
 
-Nothing below is started. Sections A to C are in the order suggested; the rest
+Sections A to C are in the order suggested; the rest
 can be picked in any order.
 
-The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3).
-None compiles yet. With control lines and `PUBLIC` / `EXTERNAL` imitated by a
-script, 20 did, and the others stopped first at the causes counted here. A file
-can have more behind the first one.
+The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3), of
+which 32 compile and assemble as they are, once their external names are given
+some address. `LOAD` of CP/M 2.2 was also run, on the simulator with a small
+file system: it makes the right COM file from a HEX file and reports a bad check
+sum. The others stopped first at the causes counted here. A file can have more
+behind the first one.
 
 ## A. Finish the original sources
 
-- [ ] Control lines: skip `$TITLE`, `$PAGE` and the like; `$INCLUDE (:F1:NAME)`
+- [x] Control lines: skip `$TITLE`, `$PAGE` and the like; `$INCLUDE (:F1:NAME)`
       with the drive ignored and the case of the file name not significant
       (Ctrl-Z ends the included file, not the program); `$IF` / `$SET`
-- [ ] `PUBLIC` and `EXTERNAL`, accepted in a single file at first
-- [ ] `STACKPTR`, to read and to assign (10 files)
+- [x] `PUBLIC` and `EXTERNAL`, accepted in a single file at first
+- [x] `STACKPTR`, to read and to assign (10 files)
 - [ ] A comment opened inside `LITERALLY '/*'`, used to switch code off (up to
       10 files)
 - [ ] `.NAME` of a procedure or label, also in `DATA` (7 files)
@@ -101,6 +103,7 @@ can have more behind the first one.
       The hard one: they see the flags of the instruction before, so the order
       Intel's compiler generates matters, and the peephole pass must keep it
 - [ ] `CALL` through an address variable
+- [ ] `GO TO` from a nested procedure to a label of the procedure around it (1)
 - [ ] Labels that belong to their `DO` block instead of the whole procedure
 - [ ] `DATA` stored between the procedures, for programs that look for a
       procedure behind it (`cycle-detection`)
@@ -122,10 +125,9 @@ do their job under a CP/M emulator.
       output. Today it is a set of throw-away scripts
 - [ ] Give that CP/M a command line and files, to check the five programs that
       need them
-- [ ] A jump from a procedure to a label of the main program leaves the return
+- [x] A jump from a procedure to a label of the main program left the return
       address on the stack (two bytes each time, measured), so doing it in a loop
-      uses the stack up. Intel sets
-      the stack pointer again at such a label
+      used the stack up
 
 ## D. Smaller, faster code
 

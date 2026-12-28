@@ -36,10 +36,10 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 
 These either raise a `CodegenError` with a clear message, or are rejected at parse/sema:
 
-- `$` control lines, `PUBLIC` and `EXTERNAL`.
+- Linking: `PUBLIC` and `EXTERNAL` are understood, but one file is compiled at a time.
 - Whole-array arguments (must pass an address via `.NAME`).
 - Multi-register structured returns (e.g. monitor's `inpblock` which returns `HL` + `DE` + `BC`).
-- Built-ins: `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, `STACKPTR`, and `PLUS` / `MINUS`.
+- Built-ins: `SCL`, `SCR`, `CARRY`, `ZERO`, `SIGN`, `PARITY`, and `PLUS` / `MINUS`.
 
 ---
 
@@ -84,6 +84,7 @@ bunx rk86 --exit-halt foo.bin          # run on a Radio-86RK emulator
 | `-o <path>` | Output `.asm` path (default: input name with `.plm` replaced by `.asm`). |
 | `--org <hex>` | `org` address for the code section. Default: the program's own `100H:` line, or `0100h`. Pass `0` for Radio-86RK. |
 | `--stack <hex>` | Emit `lxi sp, <hex>` as the first instruction. For rk86 pass `76CFh` (just below video memory). |
+| `--set <name>[=<n>]` | Set a switch for `$IF`. Can be given several times. |
 | `--no-vectors` | Do not place jumps to `INTERRUPT` procedures at `8 * n`. |
 | `--tokens` | Dump the token stream and exit. |
 | `--ast` | Dump the AST as JSON and exit. |
@@ -175,7 +176,44 @@ EOF
 
 `GO TO` a number leaves for that address with the procedure's parameters in `C` and `E` (`BYTE`) or `BC` and `DE` (`ADDRESS`), as Intel's compiler passes them. The routine there returns to the caller of the procedure, with a result in `A` or `HL`. `GO TO` a variable does the same for the address it holds.
 
-Two things differ from Intel's compiler. `DATA` is stored with the variables after the code, not between the procedures, so a program cannot use it to find the address of the procedure that follows. A label must be unique in its procedure, also across `DO` blocks.
+`STACKPTR` is the stack pointer, to read and to assign:
+
+```plm
+DECLARE OLDSP ADDRESS, STACK (32) ADDRESS;
+OLDSP = STACKPTR; STACKPTR = .STACK(LENGTH(STACK));
+```
+
+Read it in a statement of its own: in the middle of an expression the compiler may have something on the stack. A `GO TO` from a procedure to a label of the main program puts the stack pointer back to where the main program had it.
+
+### Control lines
+
+A `$` in the first column starts a control line:
+
+| Line | Meaning |
+| --- | --- |
+| `$INCLUDE (:F1:FCB.LIT)` | Read that file here. It is looked for next to the file with the `$INCLUDE`, without the drive; capitals do not matter. |
+| `$SET (DEBUG, SIZE = 3)`, `$RESET (DEBUG)` | Set switches, to 0FFH unless a number is given, or clear them. |
+| `$IF DEBUG AND SIZE > 2`, `$ELSEIF`, `$ELSE`, `$ENDIF` | Choose what is compiled. A switch that was never set is 0, and only the lowest bit counts. |
+
+All others, such as `$TITLE` or `$EJECT`, are skipped, and so are misspelled ones.
+
+### PUBLIC and EXTERNAL
+
+`PUBLIC` procedures are kept even if nothing calls them, and `PUBLIC` variables always stay in memory. `EXTERNAL` procedures, variables and labels are used under their plain lowercase names, which the output lists in its second line and does not define. Put the definitions in place of the last line, `end`, before assembling it:
+
+```bash
+plm80 prog.plm -o prog.asm
+(sed '$d' prog.asm; echo 'bdisk equ 4'; cat mon1.asm) > all.asm
+bunx asm8080 all.asm -o .
+```
+
+Code added there comes after `MEMORY`, so a program that uses `MEMORY` needs it somewhere else, with an `org` of its own.
+
+An `EXTERNAL` procedure finds its parameters in memory (`mon1_f`, `mon1_a`), or in registers if declared with `REGS(...)`; see [`info/calling-convention.md`](info/calling-convention.md). This is not how Intel's compiler passes them, so assembly files written for it need a few lines in between.
+
+### Differences from Intel's compiler
+
+`DATA` is stored with the variables after the code, not between the procedures, so a program cannot use it to find the address of the procedure that follows. A label must be unique in its procedure, also across `DO` blocks.
 
 ---
 
@@ -332,9 +370,9 @@ Rough ordering, highest leverage first within each group.
 
 1. **Structured returns.** Specifically the `HL + DE + BC` tuple returned by monitor routines like `inpblock`. Needs an AST-level multi-value notion and destructuring assignment.
 2. **Whole-array arguments.** PL/M-80 allows passing an array by name (not just `.NAME`) and having the callee index into it. Covers a large fraction of idiomatic monitor-ROM usage.
-3. **Control lines and the other gaps** listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
+3. **The gaps** listed in [`PLAN.md`](PLAN.md) that keep original Intel sources from compiling.
 4. **Remaining built-ins.** Shifts through carry and the CPU flags.
-5. **Multi-module builds.** `PUBLIC` / `EXTERNAL` declarations with per-file compilation and a single `asm8080` invocation at link time.
+5. **Multi-module builds.** Several files at once, with `EXTERNAL` checked against `PUBLIC`.
 
 ### Tooling and quality
 

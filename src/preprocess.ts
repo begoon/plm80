@@ -1,4 +1,4 @@
-import { tokenize } from "./lexer.ts";
+import { tokenizeText } from "./lexer.ts";
 import type { Keyword, Token } from "./token.ts";
 
 /*  Expand PL/M-80 LITERALLY macros at the token level.
@@ -32,7 +32,7 @@ export function preprocess(tokens: Token[]): Token[] {
         if (lead && tokens[i]!.kind === "ident" && tokens[i + 2]?.kind === "string" && isEnd(tokens[i + 3])) {
             const word = expand(tokens[i + 1]!, macros, new Set());
             if (word.length === 1 && isKw(word[0], "LITERALLY")) {
-                const body = tokenize(tokens[i + 2]!.text);
+                const body = tokenizeText(tokens[i + 2]!.text);
                 body.pop();
                 macros.set(tokens[i]!.text, body);
                 i += 3;

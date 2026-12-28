@@ -1,12 +1,12 @@
-import type { Keyword, Pos, Token } from "./token.ts";
+import { where, type Keyword, type Pos, type Token } from "./token.ts";
 import { nodes } from "./ast.ts";
 import type {
-    BinOp, Decl, Expr, GotoStmt, IterStmt, Item, LValue, Member, MemberRef, PlmType, Proc, Program, Stmt,
+    BinOp, Decl, Expr, GotoStmt, IterStmt, Item, Linkage, LValue, Member, MemberRef, PlmType, Proc, Program, Stmt,
 } from "./ast.ts";
 
 export class ParseError extends Error {
     constructor(message: string, readonly pos: Pos) {
-        super(`${pos.line}:${pos.col}: ${message}`);
+        super(`${where(pos)}: ${message}`);
     }
 }
 
@@ -119,8 +119,10 @@ class Parser {
         let regs: import("./ast.ts").ParamReg[] | undefined;
         let interrupt: number | undefined;
         let reentrant = false;
-        while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT") || this.isKw("REENTRANT")) {
-            if (this.isKw("REENTRANT")) {
+        let linkage: Linkage | undefined;
+        while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT") || this.isKw("REENTRANT") || this.atLinkage()) {
+            if (this.atLinkage()) linkage = this.linkage(linkage);
+            else if (this.isKw("REENTRANT")) {
                 this.eatKw("REENTRANT");
                 reentrant = true;
             } else if (this.isKw("INTERRUPT")) {
@@ -156,18 +158,19 @@ class Parser {
             }
         }
         this.eatPunct(";");
-        if (at !== undefined) {
+        const external = linkage === "external";
+        if (at !== undefined || external) {
             for (const item of body) {
                 if (item.kind !== "decl") {
                     throw new ParseError(
-                        `PROCEDURE ${nameTok.text} AT(...) must have no statements; body may only DECLARE its parameters`,
+                        `PROCEDURE ${nameTok.text} ${external ? "EXTERNAL" : "AT(...)"} must have no statements; body may only DECLARE its parameters`,
                         item.pos,
                     );
                 }
             }
         }
-        if (regs !== undefined && at === undefined) {
-            throw new ParseError(`REGS requires AT(...) on procedure ${nameTok.text}`, nameTok.pos);
+        if (regs !== undefined && at === undefined && !external) {
+            throw new ParseError(`REGS requires AT(...) or EXTERNAL on procedure ${nameTok.text}`, nameTok.pos);
         }
         if (regs !== undefined && regs.length !== params.length) {
             throw new ParseError(
@@ -181,6 +184,9 @@ class Parser {
         if (reentrant && (interrupt !== undefined || at !== undefined)) {
             throw new ParseError(`REENTRANT cannot be combined with INTERRUPT or AT on procedure ${nameTok.text}`, nameTok.pos);
         }
+        if (external && (interrupt !== undefined || reentrant || at !== undefined)) {
+            throw new ParseError(`EXTERNAL cannot be combined with INTERRUPT, REENTRANT or AT on procedure ${nameTok.text}`, nameTok.pos);
+        }
         const proc: Proc = {
             kind: "proc",
             name: nameTok.text,
@@ -193,7 +199,19 @@ class Parser {
         if (regs !== undefined) proc.regs = regs;
         if (interrupt !== undefined) proc.interrupt = interrupt;
         if (reentrant) proc.reentrant = true;
+        if (linkage) proc.linkage = linkage;
         return proc;
+    }
+
+    private atLinkage(): boolean { return this.isKw("PUBLIC") || this.isKw("EXTERNAL"); }
+
+    // PUBLIC or EXTERNAL, if one is here; `before` is what was read earlier.
+    private linkage(before?: Linkage): Linkage | undefined {
+        if (!this.atLinkage()) return before;
+        const t = this.at();
+        if (before) throw new ParseError(`PUBLIC or EXTERNAL given twice`, t.pos);
+        this.i++;
+        return t.text === "PUBLIC" ? "public" : "external";
     }
 
     private declarations(out: Item[]): void {
@@ -220,8 +238,13 @@ class Parser {
             while (this.isPunct(",")) { this.eatPunct(","); names.push(this.declaredName()); }
             this.eatPunct(")");
         } else names.push(this.declaredName());
-        // Labels need no declaration.
-        if (this.isKw("LABEL")) { this.eatKw("LABEL"); return; }
+        // Labels need no declaration, unless other files have to do with them.
+        if (this.isKw("LABEL")) {
+            this.eatKw("LABEL");
+            const linkage = this.linkage();
+            if (linkage) for (const n of names) out.push({ kind: "label", name: n.name, linkage, pos: n.pos });
+            return;
+        }
         // (*) takes the size from the values; so does DATA without a type.
         const open = this.isPunct("(") && this.isPunct("*", 1) && this.isPunct(")", 2);
         if (open) this.i += 3;
@@ -232,9 +255,11 @@ class Parser {
         }
         let initial: Expr[] | undefined;
         let at: Expr | undefined;
+        let linkage = this.linkage();
         if (this.isKw("AT")) {
             const { pos } = this.eatKw("AT");
             at = this.isPunct("(") ? this.parenExpr() : { kind: "num", value: this.parseAtAddress(), pos };
+            linkage = this.linkage(linkage);
         }
         const data = this.isKw("DATA");
         if (data || this.isKw("INITIAL")) {
@@ -252,6 +277,10 @@ class Parser {
             }
             const room = type.kind === "array" || type.kind === "struct" ? Infinity : names.length;
             if (initial.length > room) throw new ParseError(`too many ${word} values: ${initial.length} for ${room}`, kw.pos);
+            linkage = this.linkage(linkage);
+        }
+        if (linkage === "external" && (at !== undefined || initial || names.some((n) => n.based !== undefined))) {
+            throw new ParseError(`EXTERNAL cannot be combined with AT, INITIAL, DATA or BASED`, kw.pos);
         }
         if ((type.kind === "array" && type.size === OPEN_SIZE) || (type.kind === "struct" && type.count === OPEN_SIZE)) {
             throw new ParseError(`(*) needs INITIAL or DATA values to count, and a type that is not a STRUCTURE`, kw.pos);
@@ -262,6 +291,7 @@ class Parser {
             const values = names.length > 1 ? initial?.slice(i, i + 1) : initial;
             if (values && values.length > 0) base.initial = values;
             if (data) base.data = true;
+            if (linkage) base.linkage = linkage;
             // Several names at one address follow each other.
             if (at !== undefined) {
                 base.at = i === 0 ? at : { kind: "bin", op: "+", lhs: at, rhs: { kind: "num", value: i * bytesOf(type), pos: n.pos }, pos: n.pos };
