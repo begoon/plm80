@@ -1336,8 +1336,20 @@ class Parser {
     }
     let at;
     let regs;
-    while (this.isKw("AT") || this.isKw("REGS")) {
-      if (this.isKw("AT")) {
+    let interrupt;
+    while (this.isKw("AT") || this.isKw("REGS") || this.isKw("INTERRUPT")) {
+      if (this.isKw("INTERRUPT")) {
+        const kw = this.eatKw("INTERRUPT");
+        if (interrupt !== undefined)
+          throw new ParseError(`duplicate INTERRUPT`, kw.pos);
+        const t = this.at();
+        if (t.kind !== "number")
+          throw new ParseError(`expected an interrupt number, 0 to 7`, t.pos);
+        this.i++;
+        interrupt = this.numValue(t);
+        if (interrupt > 7)
+          throw new ParseError(`interrupt number must be 0 to 7, got ${interrupt}`, t.pos);
+      } else if (this.isKw("AT")) {
         if (at !== undefined)
           throw new ParseError(`duplicate AT`, this.at().pos);
         this.eatKw("AT");
@@ -1377,6 +1389,9 @@ class Parser {
     if (regs !== undefined && regs.length !== params.length) {
       throw new ParseError(`REGS has ${regs.length} registers but procedure ${nameTok.text} has ${params.length} parameters`, nameTok.pos);
     }
+    if (interrupt !== undefined && (params.length > 0 || returnType || at !== undefined)) {
+      throw new ParseError(`INTERRUPT procedure ${nameTok.text} cannot have parameters, a type, AT or REGS`, nameTok.pos);
+    }
     const proc = {
       kind: "proc",
       name: nameTok.text,
@@ -1390,6 +1405,8 @@ class Parser {
       proc.at = at;
     if (regs !== undefined)
       proc.regs = regs;
+    if (interrupt !== undefined)
+      proc.interrupt = interrupt;
     return proc;
   }
   declarations(out) {
@@ -1584,6 +1601,13 @@ class Parser {
       return this.returnStmt();
     if (this.isKw("GO") || this.isKw("GOTO"))
       return this.gotoStmt();
+    for (const [kw, op] of [["ENABLE", "enable"], ["DISABLE", "disable"], ["HALT", "halt"]]) {
+      if (!this.isKw(kw))
+        continue;
+      this.eatKw(kw);
+      this.eatPunct(";");
+      return { kind: "cpu", op, pos: t.pos };
+    }
     if (this.isPunct(";")) {
       this.i++;
       return { kind: "null", pos: t.pos };
@@ -1929,6 +1953,8 @@ function analyze(program) {
     sigOf: new Map,
     calls: new Map,
     addressTaken: new Set,
+    inInterrupt: new Set,
+    outsideInterrupt: new Set,
     baseOf: new Map,
     memberOf: new Map
   };
@@ -1940,6 +1966,7 @@ function analyze(program) {
 class Analyzer {
   res;
   caller = null;
+  enabling = new Map;
   constructor(res) {
     this.res = res;
   }
@@ -1948,8 +1975,47 @@ class Analyzer {
     for (const item of p.items)
       this.walkItem(item, this.res.global);
     this.rejectRecursion();
+    this.checkInterrupts(p);
+  }
+  checkInterrupts(p) {
+    const procs = p.items.filter((it) => it.kind === "proc");
+    const reach = (into, roots) => {
+      for (const root of roots)
+        for (const q of procs)
+          if (canReach(this.res, root, q))
+            into.add(q);
+    };
+    const { inInterrupt, outsideInterrupt } = this.res;
+    const byNumber = new Map;
+    for (const proc of procs) {
+      if (proc.interrupt === undefined)
+        continue;
+      const other = byNumber.get(proc.interrupt);
+      if (other)
+        throw new SemaError(`interrupt ${proc.interrupt} already has procedure '${other.name}'`, proc.pos);
+      byNumber.set(proc.interrupt, proc);
+    }
+    reach(inInterrupt, byNumber.values());
+    reach(outsideInterrupt, this.res.calls.get(null)?.keys() ?? []);
+    reach(outsideInterrupt, [...this.res.addressTaken].filter((q) => q.interrupt === undefined));
+    if (!p.items.some((it) => it.kind !== "decl" && it.kind !== "proc")) {
+      reach(outsideInterrupt, procs.filter((q) => !inInterrupt.has(q)));
+    }
+    for (const proc of inInterrupt) {
+      const enabling = this.enabling.get(proc);
+      if (enabling) {
+        throw new SemaError(`${enabling.op.toUpperCase()} in '${proc.name}' would let an interrupt interrupt itself; ` + `interrupts are enabled again when the INTERRUPT procedure returns`, enabling.pos);
+      }
+      const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+      if (own && outsideInterrupt.has(proc)) {
+        throw new SemaError(`procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` + `its parameters and variables in mid-call; use a separate copy for the interrupt`, proc.pos);
+      }
+    }
   }
   recordCall(callee, pos) {
+    if (callee.interrupt !== undefined) {
+      throw new SemaError(`'${callee.name}' is an INTERRUPT procedure and cannot be called`, pos);
+    }
     let edges = this.res.calls.get(this.caller);
     if (!edges)
       this.res.calls.set(this.caller, edges = new Map);
@@ -2129,6 +2195,10 @@ class Analyzer {
     switch (s.kind) {
       case "null":
       case "label":
+        return;
+      case "cpu":
+        if (s.op !== "disable" && !this.enabling.has(enclosingProc))
+          this.enabling.set(enclosingProc, s);
         return;
       case "assign":
         this.checkAssign(s, scope);
@@ -2687,7 +2757,7 @@ function simplifyJumps(input) {
       out.push(l);
       continue;
     }
-    if (isOp(prev, "jmp", "ret", "pchl") && !isOp(l, "dw", "ds")) {
+    if (isOp(prev, "jmp", "ret", "pchl") && !isOp(l, "dw", "ds", "org")) {
       changed = true;
       continue;
     }
@@ -2970,6 +3040,7 @@ class Usage {
   usedIn = new Map;
   outlives = new Set;
   byProc = new Map;
+  shared = new Set;
   constructor(program, res) {
     this.res = res;
     for (const node of nodes(program)) {
@@ -2984,9 +3055,24 @@ class Usage {
       this.findCounters(proc.body, scope);
     for (const [proc, scope] of res.scopeOf)
       this.byProc.set(proc, this.direct(proc.body, scope).touched);
+    this.findShared(program);
+  }
+  findShared(program) {
+    if (this.res.inInterrupt.size === 0)
+      return;
+    const used = (procs) => [...procs].flatMap((p) => [...this.byProc.get(p)]);
+    const inside = new Set(this.res.inInterrupt);
+    for (const p of this.byProc.keys())
+      if ([...inside].some((q) => this.callsBack(q, p)))
+        inside.add(p);
+    const main = this.direct(program.items.filter((it) => it.kind !== "proc"), this.res.global).touched;
+    const outside = new Set([...main, ...used(this.res.outsideInterrupt)]);
+    for (const d of used(inside))
+      if (outside.has(d))
+        this.shared.add(d);
   }
   isPrivate(d) {
-    return d.at === undefined && d.based === undefined && !this.addressed.has(d);
+    return d.at === undefined && d.based === undefined && !this.addressed.has(d) && !this.shared.has(d);
   }
   isCounterOnly(d) {
     return this.isPrivate(d) && !this.outlives.has(d);
@@ -3110,6 +3196,7 @@ class Codegen {
   reg = null;
   loopRegs = new Map;
   counters = new Set;
+  interruptEnd = null;
   nestedCycles = 0;
   constructor(program, res, opts) {
     this.program = program;
@@ -3117,13 +3204,13 @@ class Codegen {
     this.opts = opts;
     this.labels = new Labels(program, res);
     this.usage = new Usage(program, res);
-    this.shared = new Set(this.absoluteDecls().map((d) => this.labels.ofDecl(d)));
+    this.shared = new Set([...this.absoluteDecls(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
   }
   run() {
     const origin = this.opts.origin ?? 256;
     this.text(`; generated by plm-80`);
     this.emitAbsoluteEqus();
-    this.ins("org", hex16(origin));
+    this.emitVectors(origin);
     this.label("start");
     if (this.opts.stack !== undefined)
       this.ins("lxi", "sp", hex16(this.opts.stack));
@@ -3136,6 +3223,8 @@ class Codegen {
       } else
         this.emitStmt(item);
     }
+    if (this.interrupts().length > 0)
+      this.ins("di");
     this.ins("hlt");
     for (const proc of this.procs) {
       if (proc.at !== undefined)
@@ -3161,12 +3250,35 @@ class Codegen {
   optimize(lines) {
     return peephole(lines, (label) => this.shared.has(label));
   }
+  interrupts() {
+    return this.program.items.filter((it) => it.kind === "proc" && it.interrupt !== undefined).sort((a, b) => a.interrupt - b.interrupt);
+  }
+  emitVectors(origin) {
+    const vectors = this.opts.vectors === false ? [] : this.interrupts();
+    const end = Math.max(0, ...vectors.map((p) => 8 * p.interrupt + 3));
+    const jump = origin < end;
+    for (const p of vectors) {
+      const at = 8 * p.interrupt;
+      if (jump && at < origin + 3 && origin < at + 3) {
+        throw new CodegenError(`the vector of interrupt ${p.interrupt} at ${hex16(at)} overlaps the program entry at ${hex16(origin)}; ` + `change --org or use --no-vectors`, p.pos);
+      }
+    }
+    if (jump) {
+      this.ins("org", hex16(origin));
+      this.ins("jmp", "start");
+    }
+    for (const p of vectors) {
+      this.ins("org", hex16(8 * p.interrupt));
+      this.ins("jmp", this.labels.ofProc(p));
+    }
+    this.ins("org", hex16(jump ? end : origin));
+  }
   isUsed(proc) {
-    if (proc.at !== undefined || this.res.addressTaken.has(proc))
+    if (proc.at !== undefined || proc.interrupt !== undefined || this.res.addressTaken.has(proc))
       return true;
     if (!this.program.items.some((it) => it.kind !== "decl" && it.kind !== "proc"))
       return true;
-    const roots = [...this.res.calls.get(null)?.keys() ?? [], ...this.res.addressTaken];
+    const roots = [...this.res.calls.get(null)?.keys() ?? [], ...this.res.addressTaken, ...this.interrupts()];
     return roots.some((r) => canReach(this.res, r, proc));
   }
   absoluteDecls() {
@@ -3188,14 +3300,33 @@ class Codegen {
   emitProc(proc) {
     this.currentProc = proc;
     this.label(this.labels.ofProc(proc));
-    for (const item of proc.body) {
-      if (item.kind === "decl" || item.kind === "proc")
-        continue;
-      this.emitStmt(item);
+    if (proc.interrupt !== undefined) {
+      this.emitInterruptBody(proc);
+      this.currentProc = null;
+      return;
     }
+    this.emitBody(proc.body);
     if (!this.lastLineIsRet())
       this.ins("ret");
     this.currentProc = null;
+  }
+  emitInterruptBody(proc) {
+    const { out } = this;
+    const end = this.interruptEnd = this.fresh("intend");
+    this.out = [];
+    this.emitBody(proc.body);
+    const body = this.out;
+    this.out = out;
+    this.interruptEnd = null;
+    const saved = usedPairs(body);
+    for (const pair of saved)
+      this.ins("push", pair);
+    out.push(...body);
+    this.label(end);
+    for (const pair of saved.reverse())
+      this.ins("pop", pair);
+    this.ins("ei");
+    this.ins("ret");
   }
   lastLineIsRet() {
     const last = this.out.at(-1);
@@ -3341,7 +3472,18 @@ class Codegen {
         this.spill();
         if (s.value)
           this.evalValue(s.value, this.procReturnType());
-        this.ins("ret");
+        if (this.interruptEnd)
+          this.ins("jmp", this.interruptEnd);
+        else
+          this.ins("ret");
+        return;
+      case "cpu":
+        if (s.op !== "disable")
+          this.ins("ei");
+        if (s.op === "disable")
+          this.ins("di");
+        if (s.op === "halt")
+          this.ins("hlt");
         return;
       case "goto":
         this.spill();
@@ -4964,6 +5106,28 @@ var MIRRORED = { "<": ">", ">": "<", "<=": ">=", ">=": "<=" };
 var BYTE_OPS = { "+": "add", "-": "sub", AND: "ana", OR: "ora", XOR: "xra" };
 var BYTE_HELPERS = { "*": "rt_mul8", "/": "rt_div8", MOD: "rt_mod8" };
 var WORD_HELPERS = { "*": "rt_mul16", "/": "rt_div16", MOD: "rt_mod16" };
+function usedPairs(code) {
+  const pairs = ["psw", "b", "d", "h"];
+  const used = new Set;
+  const KEEPS_PSW = new Set(["mov", "mvi", "lxi", "lhld", "shld", "inx", "dcx", "xchg", "push", "pop", "jmp"]);
+  for (const l of code) {
+    if (l.kind !== "op")
+      continue;
+    if (l.op === "call")
+      return pairs;
+    if (!KEEPS_PSW.has(l.op) || l.args.includes("a"))
+      used.add("psw");
+    if (["lhld", "shld", "dad", "xchg", "pchl"].includes(l.op))
+      used.add("h");
+    if (l.op === "xchg")
+      used.add("d");
+    for (const [pair, names] of [["b", ["b", "c"]], ["d", ["d", "e"]], ["h", ["h", "l", "m"]]]) {
+      if (l.args.some((a) => names.includes(a)))
+        used.add(pair);
+    }
+  }
+  return pairs.filter((p) => used.has(p));
+}
 function mulPlan(n, want) {
   const byHigh = want === "word" && (n & 255) === 0;
   const digits = (byHigh ? n >> 8 : n).toString(2).slice(1);
@@ -4993,7 +5157,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 08:09:59";
+var BUILD_TIME = "2026-12-28 08:24:11";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
