@@ -1,5 +1,5 @@
 import { asm } from "asm8080";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { CodegenError, generate, type CodegenOptions } from "../src/codegen.ts";
 import { tokenize } from "../src/lexer.ts";
 import { parse } from "../src/parser.ts";
@@ -540,4 +540,28 @@ test("EXTERNAL variables are read each time and are not part of a frame", () => 
     const pushes = (decl: string): number => compile(`F: PROCEDURE (N) ADDRESS REENTRANT; ${decl} DECLARE N ADDRESS;
         IF N = 0 THEN RETURN 0; RETURN F(N - 1) + N; END F; DECLARE R ADDRESS; R = F(3);`).match(/push/g)!.length;
     expect(pushes("DECLARE V ADDRESS EXTERNAL;")).toBe(pushes(""));
+});
+
+describe("CALL through an address that may lead anywhere", () => {
+    const loop = (before: string, call = "CALL P"): string =>
+        compile(`DECLARE P ADDRESS, A ADDRESS, I BYTE, T (9) BYTE; ${before} P = 5; DO I = 0 TO 8; T(I) = 1; T(I) = T(I) + I; ${call}; END; L: ;`);
+    const inRegister = /inr +c/;
+    test("leaves loop variables in registers if nothing here can be reached", () => {
+        expect(loop("")).toMatch(inRegister);
+        expect(loop("G: PROCEDURE; CALL P; END G;", "CALL G")).toMatch(inRegister);
+    });
+    test("but not if a jump could come back to a label", () => {
+        for (const label of ["A = .L;", "DECLARE L LABEL PUBLIC;"]) {
+            expect(loop(label)).not.toMatch(inRegister);
+            expect(loop(`G: PROCEDURE; CALL P; END G; ${label}`, "CALL G")).not.toMatch(inRegister);
+        }
+    });
+    test("nor if it could run a PUBLIC procedure that uses the variable", () => {
+        expect(loop("Q: PROCEDURE PUBLIC; I = I + 1; END Q;")).not.toMatch(inRegister);
+    });
+    test("the entry of a procedure that is elsewhere jumps to it", () => {
+        const out = compile("E: PROCEDURE (X) EXTERNAL; DECLARE X BYTE; END E; DECLARE P ADDRESS; P = .E; CALL P(1);");
+        expect(out).toMatch(/lxi +h, rt_in_e\n/);
+        expect(out).toMatch(/rt_in_e:\n +mov +a, c\n +sta +e_x\n +jmp +e\n/);
+    });
 });

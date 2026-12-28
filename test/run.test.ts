@@ -1003,3 +1003,83 @@ test("a label belongs to the statement after it", () => {
     expect(word("V = 1; DO CASE V; L0: R = 7; L1: M1: R = 8; R = 9; END;")).toBe(8);
     expect(word("V, R = 0; IF V THEN; ELSE L: DO; R = R + 1; IF R < 4 THEN GO TO L; END;")).toBe(4);
 });
+
+describe("CALL through an address", () => {
+    const procs = `DECLARE P ADDRESS, B BYTE; ONE: PROCEDURE (C); DECLARE C BYTE; R = R * 10 + C; END ONE;
+        TWO: PROCEDURE (A, C); DECLARE A ADDRESS, C BYTE; R = A - C; END TWO; NONE: PROCEDURE; R = R + 1; END NONE; R = 0; `;
+    test("passes up to two arguments", () => {
+        expect(word(`${procs} P = .ONE; CALL P(3); B = 4; CALL P(B); P = .NONE; CALL P;`)).toBe(35);
+        expect(word(`${procs} P = .TWO; V = 1000; CALL P(V + 1, 2);`)).toBe(999);
+        expect(() => word(`${procs} CALL P(1, 2, 3);`)).toThrow(/at most two arguments/);
+        expect(() => word(`${procs} CALL B;`)).toThrow(/not a procedure or an ADDRESS variable/);
+    });
+    test("still allows direct calls of the same procedure", () => {
+        expect(word(`${procs} P = .ONE; CALL ONE(1); CALL P(2); CALL ONE(3);`)).toBe(123);
+    });
+    test("takes the address before the arguments change it", () => {
+        expect(word(`${procs} P = .ONE; CALL P(LOW((P := .NONE) - P) + 7);`)).toBe(7);
+        expect(word(`${procs} F: PROCEDURE BYTE; P = .NONE; RETURN 8; END F; P = .ONE; CALL P(F);`)).toBe(8);
+    });
+    test("the address can be a parameter, BASED, or in a register", () => {
+        expect(word(`${procs} DO2: PROCEDURE (Q, X); DECLARE Q ADDRESS, X BYTE; CALL Q(X); CALL Q(X + 1); END DO2; CALL DO2(.ONE, 4);`)).toBe(45);
+        expect(word(`${procs} DECLARE T (2) ADDRESS INITIAL (.NONE, .ONE), TP ADDRESS, F BASED TP ADDRESS; TP = .T(1); CALL F(6);`)).toBe(6);
+        expect(word(`${procs} DO P = .NONE TO .NONE; CALL P; CALL P; END;`)).toBe(2);
+    });
+    test("keeps the register variable of a loop, unless the procedure uses it", () => {
+        expect(word(`${procs} DECLARE T (9) BYTE; P = .ONE; DO X = 1 TO 4; T(X) = X; T(X) = T(X) + 1; CALL P(T(X)); END;`)).toBe(2345);
+        expect(word(`${procs} DECLARE T (9) BYTE; SKIP: PROCEDURE; X = X + 1; END SKIP; P = .SKIP;
+            DO X = 0 TO 7; T(X) = X; T(X) = T(X) + 1; R = R + T(X); CALL P; END;`)).toBe(16);
+    });
+    test("a jump out of the procedure ends the loop around the call", () => {
+        expect(word(`${procs} DECLARE T (20) BYTE; OUT: PROCEDURE; B = B + 1; IF B = 5 THEN GO TO L; END OUT; P = .OUT; B = 0;
+            DO X = 0 TO 9; T(X) = X; T(X) = T(X) + X; CALL P; END; L: R = X;`)).toBe(4);
+        expect(word(`${procs} DECLARE T (20) BYTE, A ADDRESS; OUT: PROCEDURE; B = B + 1; IF B = 5 THEN GO TO A; END OUT; P = .OUT; A = .L; B = 0;
+            DO X = 0 TO 9; T(X) = X; T(X) = T(X) + X; CALL P; END; L: R = X;`)).toBe(4);
+    });
+    test("saves the variables of a REENTRANT procedure that is running", () => {
+        expect(word(`DECLARE P ADDRESS; F: PROCEDURE (N) REENTRANT; DECLARE N BYTE; IF N > 1 THEN CALL P(N - 1); R = R * 10 + N; END F;
+            R = 0; P = .F; CALL P(4);`)).toBe(1234);
+        expect(word(`DECLARE P ADDRESS; F: PROCEDURE (N) REENTRANT; DECLARE N ADDRESS; G: PROCEDURE; IF N > 1 THEN CALL P(N - 1); END G;
+            CALL G; R = R * 10 + N; END F; R = 0; P = .F; CALL P(4);`)).toBe(1234);
+    });
+    test("also when only the way back to it goes through the address", () => {
+        expect(word(`DECLARE P ADDRESS, M BYTE; F: PROCEDURE (N) REENTRANT; DECLARE N BYTE; IF N > 1 THEN DO; M = N - 1; CALL P; END; R = R * 10 + N; END F;
+            H: PROCEDURE; CALL F(M); END H; R = 0; P = .H; CALL F(4);`)).toBe(1234);
+    });
+    test("GO TO an address passes parameters to a procedure of the program", () => {
+        expect(word(`${procs} VIA: PROCEDURE (A, C); DECLARE A ADDRESS, C BYTE; GO TO P; END VIA; P = .TWO; CALL VIA(500, 7);`)).toBe(493);
+    });
+    test("a routine outside gets them in BC and DE", () => {
+        const asm = compile(`DECLARE P ADDRESS; P = 5; CALL P(9, 1234H);`, { origin: 0x100, stack: 0xf000 });
+        expect(asm).toMatch(/lxi  b, 0009h\n +lxi  d, 1234h\n +call rt_call/);
+    });
+});
+
+describe("GO TO from a nested procedure to one around it", () => {
+    test("continues there, with the stack as it was", () => {
+        expect(word(`O: PROCEDURE; N: PROCEDURE; R = 1; GO TO L; END N; R = 0; CALL N; R = 50; L: R = R + 10; END O; CALL O; R = R + 100;`)).toBe(111);
+        expect(word(`O: PROCEDURE ADDRESS; M: PROCEDURE; N: PROCEDURE; IF V = 3 THEN GO TO L; END N; CALL N; END M;
+            DO WHILE 1; V = V + 1; CALL M; END; L: RETURN V; END O; V = 0; R = O + O * 0;`.replace("O + O * 0", "O + 5"))).toBe(8);
+    });
+    test("does not lose what loops keep in registers", () => {
+        expect(word(`O: PROCEDURE; DECLARE (I, B) BYTE, T (20) BYTE; N: PROCEDURE; B = B + 1; IF B = 5 THEN GO TO L; END N; B = 0;
+            DO I = 0 TO 9; T(I) = I; T(I) = T(I) + I; CALL N; END; L: R = I; END O; CALL O;`)).toBe(4);
+    });
+    test("works in the middle of an expression", () => {
+        expect(word(`O: PROCEDURE ADDRESS; N: PROCEDURE ADDRESS; GO TO L; END N; R = V * 3 + (V - N); RETURN 1; L: RETURN 2; END O; V = 9; R = 40 + O;`)).toBe(42);
+    });
+    test("each activation has its own stack", () => {
+        expect(word(`O: PROCEDURE (N) REENTRANT; DECLARE N BYTE; Q: PROCEDURE; GO TO L; END Q;
+            IF N > 0 THEN CALL O(N - 1); CALL Q; R = 9999; L: R = R * 10 + N; END O; R = 0; CALL O(3);`)).toBe(123);
+    });
+    test("respects a stack the procedure sets itself", () => {
+        expect(word(`DECLARE S (20) ADDRESS, OLD ADDRESS; O: PROCEDURE; N: PROCEDURE; GO TO L; END N;
+            OLD = STACKPTR; STACKPTR = .S(20); CALL N; L: R = STACKPTR; R = R - .S(20); STACKPTR = OLD; END O; CALL O; R = R + 5;`)).toBe(5);
+    });
+    test("an INTERRUPT procedure can be left by those in it, but not for one around it", () => {
+        const src = (label: string): string => `O: PROCEDURE; H: PROCEDURE INTERRUPT 1; N: PROCEDURE; GO TO ${label}; END N;
+            CALL N; V = 7; IN: V = V + 1; END H; X = 1; L: X = 2; END O; CALL O;`;
+        expect(() => compile(VARS + src("IN"))).not.toThrow();
+        expect(() => compile(VARS + src("L"))).toThrow(/would leave INTERRUPT procedure 'H'/);
+    });
+});

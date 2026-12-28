@@ -263,7 +263,10 @@ const HANDLER = `
 
 // GO TO from a procedure to a label of the main program: `target` is set where
 // one may be generated, and the jump is an exception here.
-class Escape extends Error {}
+class Escape extends Error { constructor(readonly to: string) { super(); } }
+const landing = (s: Step, label: string) => (): void => {
+    try { s.run(); } catch (e) { if (!(e instanceof Escape) || e.to !== label) throw e; }
+};
 let target: string | null = null, inProc = 0;
 
 let labels = 0;     // for unique GOTO targets
@@ -284,15 +287,37 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
         return { text: `DO; ${steps.map((s) => s.text).join(" ")} END;`, run: () => steps.forEach((s) => s.run()) };
     };
     if (target && inProc > 0 && rand(4) === 0) {
-        const c = value();
-        return { text: `IF ${c.text} THEN GO TO ${target};`, run: () => { if (c.eval(8) & 1) throw new Escape(); } };
+        const c = value(), to = target;
+        return { text: `IF ${c.text} THEN GO TO ${to};`, run: () => { if (c.eval(8) & 1) throw new Escape(to); } };
     }
     if (target && loops > 0 && rand(6) === 0) {
         // A call that may end the loops around it, whatever they keep in registers.
-        const c = value(), name = `IN${labels++}`;
+        const c = value(), name = `IN${labels++}`, to = target;
         return {
-            text: `DO; ${name}: PROCEDURE; IF ${c.text} THEN GO TO ${target}; END ${name}; CALL ${name}; END;`,
-            run: () => { if (c.eval(8) & 1) throw new Escape(); },
+            text: `DO; ${name}: PROCEDURE; IF ${c.text} THEN GO TO ${to}; END ${name}; CALL ${name}; END;`,
+            run: () => { if (c.eval(8) & 1) throw new Escape(to); },
+        };
+    }
+    if (depth > 0 && rand(12) === 0) {
+        // A procedure with a label that those inside it jump to.
+        const outer = target, name = `AR${labels++}`, label = `IS${labels++}`, was = inProc;
+        target = label; inProc = 0;
+        const s = block(3);
+        target = outer; inProc = was + 1;
+        const after = genStmt(rand, 0, loops);
+        inProc = was;
+        const run = landing(s, label);
+        return {
+            text: `DO; ${name}: PROCEDURE; ${s.text} ${label}: ${after.text} END ${name}; CALL ${name}; X = X + 1; END;`,
+            run: () => { run(); after.run(); BYTES.X = mask(BYTES.X + 1, 8); },
+        };
+    }
+    if (rand(16) === 0) {
+        // Through an address the arguments are words, whatever the parameters are.
+        const a = value(), b = value();
+        return {
+            text: `CALL PP(${a.text}, ${b.text});`,
+            run: () => { const v = a.eval(16), w = b.eval(16); BYTES.X = mask(v, 8); WORDS.U = w; },
         };
     }
     if (depth > 0 && rand(10) === 0) {
@@ -366,6 +391,7 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             if (rand(2) === 0) {
                 return { text: `${w}, ${b} = ${e.text};`, run: () => { const v = e.eval(16); WORDS[w] = v; BYTES[b] = mask(v, 8); } };
             }
+            if (rand(3) === 0) return { text: `CALL PS(${e.text});`, run: () => { const v = mask(e.eval(16), 8); BYTES.X = v; if (v > 100) WORDS.U = v; } };
             return { text: `CALL SETX(${e.text});`, run: () => { const v = e.eval(8); BYTES.X = v; if (v > 100) WORDS.U = v; } };
         }
         case 6: case 7: {
@@ -460,7 +486,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
             if (!label) return s;
             return {
                 text: `${s.text} ${label}: ;`,
-                run: () => { try { s.run(); } catch (e) { if (!(e instanceof Escape)) throw e; } },
+                run: landing(s, label),
             };
         });
         embeds = false;
@@ -477,6 +503,8 @@ test(`${CASES} random programs match the reference interpreter`, () => {
             DECLARE SOUT(4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE) AT (0E040H);
             ID: PROCEDURE(A, B) ADDRESS; DECLARE (A, B) ADDRESS; RETURN A - B; END ID;
             SETX: PROCEDURE(B); DECLARE B BYTE; X = B; IF B <= 100 THEN RETURN; U = B; END SETX;
+            SETXU: PROCEDURE(A, B); DECLARE A BYTE, B ADDRESS; X = A; U = B; END SETXU;
+            DECLARE PS ADDRESS INITIAL(.SETX), PP ADDRESS INITIAL(.SETXU);
             ${Object.entries({ ...BYTES, ...WORDS }).map(([k, v]) => `${k} = ${v};`).join(" ")}
             PTR = .ST; I = 1; J = 4; ${ba.map((_, i) => `N${i} = ${i};`).join(" ")}
             ${text}

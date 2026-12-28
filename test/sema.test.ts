@@ -254,8 +254,9 @@ test("names of a block are known only in it", () => {
     expect(() => run(`P: PROCEDURE (A); DECLARE A BYTE DATA (1); END P;`)).toThrow(/parameter 'A' cannot have AT, INITIAL, DATA, PUBLIC or EXTERNAL/);
 });
 
-test("GO TO may leave a nested procedure only for the main program", () => {
-    expect(() => run(`P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; L: ; END P; CALL P;`)).toThrow(/GO TO 'L' would leave 'Q'/);
+test("GO TO may leave a nested procedure", () => {
+    expect(() => run(`P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; L: ; END P; CALL P;`)).not.toThrow();
+    expect(() => run(`P: PROCEDURE; L: ; END P; Q: PROCEDURE; GO TO L; END Q; CALL Q;`)).toThrow(/undefined label 'L'/);
     expect(() => run(`P: PROCEDURE; Q: PROCEDURE; GO TO L; END Q; CALL Q; END P; CALL P; L: ;`)).not.toThrow();
 });
 
@@ -275,4 +276,10 @@ test("a PUBLIC procedure may be running when an interrupt calls it", () => {
         H: PROCEDURE INTERRUPT 1; CALL P(1); END H; V = 0;`;
     expect(() => run(src(""))).not.toThrow();
     expect(() => run(src("PUBLIC"))).toThrow(/both inside and outside an interrupt/);
+});
+
+test("a CALL through an address may run a REENTRANT procedure again", () => {
+    const src = (arg: string): string => `DECLARE P ADDRESS, G BYTE; F: PROCEDURE (A) REENTRANT; DECLARE A ADDRESS, V BYTE; CALL P(${arg}); END F; P = .F; CALL P(.G);`;
+    expect(() => run(src(".G"))).not.toThrow();
+    expect(() => run(src(".V"))).toThrow(/cannot pass the address of 'V'/);
 });

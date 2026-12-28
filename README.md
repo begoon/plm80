@@ -27,7 +27,7 @@ See [`info/plm80-refs.md`](info/plm80-refs.md) for the Intel manuals we follow (
 | Declarations | `DECLARE name TYPE`, multi-name `DECLARE (a, b, c) TYPE`, `INITIAL(...)` with numeric or string values (strings only in byte arrays), `DATA(...)` for constants, `(*)` for a size counted from the values, `AT (addr)` or `AT (.NAME(3))` for placement, `DECLARE name BASED ptr TYPE` for access through a pointer, `LABEL` (accepted, not needed) |
 | Blocks | `DECLARE` and procedures inside any `DO ... END` or procedure, known only there; a whole program as `NAME: DO; ... END NAME;` |
 | Procedures | `NAME: PROCEDURE (params) [type] [REGS(regs)] [AT (addr)]; ... END NAME;`, params typed via body `DECLARE`s; `NAME: PROCEDURE INTERRUPT n;`, `REENTRANT` for recursion |
-| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
+| Statements | assignment (single + multi-target), indexed assignment, `IF/THEN/ELSE`, `DO ... END`, `DO WHILE cond`, `DO I = a TO b [BY s]`, `DO CASE expr`, `CALL name(args)`, `CALL pointer(args)`, `RETURN [value]`, labels + `GO TO` / `GOTO`, also out of nested procedures, `GO TO 5` (an address), `ENABLE`, `DISABLE`, `HALT`, `CALL MOVE(count, .from, .to)`, `CALL TIME(n)`, `OUTPUT(port) = value` |
 | Expressions | `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `+` `-`, `(` `)` grouping, address-of (`.NAME`, `.NAME(i)`, `.NAME(i).MEMBER`), array indexing, members `NAME(i).MEMBER(j)`, procedure calls, `LOW` / `HIGH`, `SHR` / `SHL` / `ROR` / `ROL`, `LENGTH` / `LAST` / `SIZE` (constants), `DEC(a + b)` for packed decimal, `DOUBLE(b)`, `MEMORY` (the bytes after the program), `INPUT(port)` |
 | Macros | `DECLARE NAME LITERALLY 'replacement';` — textual token-level substitution, also among other names in one `DECLARE`. The text may open a comment (`'/*'`) that the source closes, to switch code off |
 | Values in expressions | `'A'` and `'AB'` as numbers, `(A := B + 1)`, `.('TEXT', 13, 10)` and `.'TEXT'` for the address of constants |
@@ -183,7 +183,7 @@ DECLARE OLDSP ADDRESS, STACK (32) ADDRESS;
 OLDSP = STACKPTR; STACKPTR = .STACK(LENGTH(STACK));
 ```
 
-Read it in a statement of its own: in the middle of an expression the compiler may have something on the stack. A `GO TO` from a procedure to a label of the main program puts the stack pointer back to where the main program had it.
+Read it in a statement of its own: in the middle of an expression the compiler may have something on the stack. A `GO TO` from a procedure to a label of the main program, or of a procedure around it, puts the stack pointer back to where it was there.
 
 An array without an index is its first element: `A = 0` sets `A(0)`, and `CALL P(A)` passes `A(0)`. To pass the array itself, pass its address, `.A`.
 
@@ -196,6 +196,18 @@ GO TO NEXT;
 ```
 
 Such a jump does not touch the stack, so one from a procedure into the main program leaves the return address there. A `GO TO` that names the label does not.
+
+A procedure can also be called through its address, with up to two arguments:
+
+```plm
+DECLARE PUT ADDRESS;
+SCREEN: PROCEDURE (C); DECLARE C BYTE; ... END SCREEN;
+PRINTER: PROCEDURE (C); DECLARE C BYTE; ... END PRINTER;
+PUT = .PRINTER;
+CALL PUT('A');
+```
+
+The compiler cannot check the number of arguments, nor see that a procedure calls itself this way: declare it `REENTRANT` if it does. There is no way to get a result back. Routines in assembly find the arguments in `BC` and `DE`; see [`info/calling-convention.md`](info/calling-convention.md).
 
 ### Control lines
 

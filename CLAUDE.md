@@ -65,9 +65,11 @@ Scopes: every `DO` with declarations is a `block` scope; procedures nest. Later 
 
 `PUBLIC` / `EXTERNAL` are `linkage` on declarations, procedures and `DECLARE ... LABEL` (a `LabelStmt` that is not a place). `isElsewhere(proc)` = `AT` or `EXTERNAL`. External code may call anything `PUBLIC` (`Usage.callsBack`) and jump to `PUBLIC` labels. A file of declarations only is a library (`isLibrary`).
 
-A `GO TO` from a procedure into the main program is in `res.unwinds`: it restores the stack pointer (`planStack`, slot `rt_sp`), and loops that may call such a procedure get no register variable (`LoopUsage.noRegister`). `STACKPTR` is predeclared (`isStackPtr`), without a symbol.
+A `GO TO` out of a procedure, into the main program or an enclosing procedure, is in `res.unwinds`: it restores the stack pointer (`planStack`, slot `rt_sp`; for a procedure `res.stackOf`, a made-up variable `RT_SP` that is part of its frame), and loops that may call such a procedure get no register variable (`LoopUsage.noRegister`). `STACKPTR` is predeclared (`isStackPtr`), without a symbol.
 
 An array or structure array without an index is its first element. Labels after `THEN`, `ELSE` or in `DO CASE` belong to the statement behind them: `branch()` in the parser puts them in a `DO`. `res.labelTaken`: with `.LABEL` in the program, jumps through an address and external routines count as unwinding. A `LITERALLY` text that opens a comment is handled in the lexer (`openers`).
+
+`CALL` through an address variable: `res.callsAddress` (statements), `res.addressCalls` (who does it), `res.byAddress` (what it may run, followed by `canReach`; filled after the recursion check, which only looks at direct calls). Arguments go in BC and DE; `entryOf` / `emitEntry` give a procedure whose address is taken an entry `rt_in_x` that stores them (`hasEntry`).
 
 Intel program frame: `100H:` before any code (`Program.origin`, `--org` wins), `EOF`, `GO TO <number>` or an address variable (`res.leaves`; `passParams` loads BC/DE from the slots first).
 

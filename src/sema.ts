@@ -66,7 +66,16 @@ export type Resolution = {
     leaves: Set<Proc>;
     // GO TO statements in procedures that jump into the main program, and the
     // procedures they are in.
-    unwinds: Map<GotoStmt, Proc>;
+    unwinds: Map<GotoStmt, { from: Proc; to: Proc | null }>;
+    // Where a procedure keeps its stack pointer for jumps out of those nested in it.
+    stackOf: Map<Proc, Decl>;
+    // Procedures (null: the main program) with a CALL through an address.
+    addressCalls: Set<Proc | null>;
+    callsAddress: Set<CallStmt>;
+    // What such a call may run: everything whose address is taken or known elsewhere.
+    byAddress: Set<Proc>;
+    // Are parameters passed to an unknown address, in BC and DE?
+    passesByRegister: boolean;
     // Can code of another file jump into this one?
     publicLabels: boolean;
     // Is the address of a label used?  Then a jump to an address may lead there.
@@ -119,6 +128,11 @@ export function analyze(program: Program): Resolution {
         baseOf: new Map(),
         leaves: new Set(),
         unwinds: new Map(),
+        stackOf: new Map(),
+        addressCalls: new Set(),
+        callsAddress: new Set(),
+        byAddress: new Set(),
+        passesByRegister: false,
         publicLabels: false,
         labelTaken: false,
         memberOf: new Map(),
@@ -140,6 +154,13 @@ class Analyzer {
         this.hoist(p.items, this.res.global, null);
         this.walkItems(p.items, this.res.global, null);
         this.checkRecursion();
+        // From here on canReach() follows calls through an address as well.
+        if (this.res.addressCalls.size > 0) {
+            for (const q of [...this.res.addressTaken, ...this.res.procs.filter((q) => q.linkage === "public")]) {
+                if (q.interrupt === undefined) this.res.byAddress.add(q);
+            }
+        }
+        this.checkReentrant();
         this.checkInterrupts(p);
     }
 
@@ -159,7 +180,7 @@ class Analyzer {
             byNumber.set(proc.interrupt, proc);
         }
         reach(inInterrupt, byNumber.values());
-        reach(outsideInterrupt, this.res.calls.get(null)?.keys() ?? []);
+        reach(outsideInterrupt, calledBy(this.res, null));
         reach(outsideInterrupt, [...this.res.addressTaken].filter((q) => q.interrupt === undefined));
         reach(outsideInterrupt, procs.filter((q) => q.linkage === "public" && q.interrupt === undefined));
         // In a file without a main program anything may be called from elsewhere.
@@ -207,7 +228,6 @@ class Analyzer {
                 throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
             }
         }
-        this.checkReentrant();
     }
 
     // All activations of a procedure keep their variables at the same address,
@@ -225,12 +245,12 @@ class Analyzer {
         for (const node of this.res.procs.flatMap((p) => [...ownNodes(p.body)])) {
             if (node.kind !== "call") continue;
             const callee = this.res.symOf.get(node as CallStmt);
-            if (callee?.kind !== "proc") continue;
+            const callees = callee?.kind === "proc" ? [callee.proc] : this.res.callsAddress.has(node as CallStmt) ? [...this.res.byAddress] : [];
             for (const arg of ownNodes((node as CallStmt).args)) {
                 if (arg.kind !== "addrOf") continue;
                 const sym = this.res.symOf.get(arg as Expr);
                 const owner = sym?.kind === "var" || sym?.kind === "param" ? ownerOf.get(sym.decl) : undefined;
-                if (owner && canReach(this.res, callee.proc, owner)) {
+                if (owner && callees.some((c) => canReach(this.res, c, owner))) {
                     throw new SemaError(
                         `cannot pass the address of '${(arg as LValue).name}' to a call that runs '${owner.name}' again; use a global variable`,
                         (arg as Expr).pos,
@@ -439,7 +459,16 @@ class Analyzer {
                     return;
                 }
                 if (!sym) throw new SemaError(`undefined procedure '${s.name}'`, s.pos);
-                if (sym.kind !== "proc") throw new SemaError(`'${s.name}' is not a procedure`, s.pos);
+                if (isPointer(sym)) {
+                    if (s.args.length > 2) throw new SemaError(`a CALL through an address passes at most two arguments, in BC and DE`, s.pos);
+                    this.res.symOf.set(s, sym);
+                    this.res.callsAddress.add(s);
+                    this.res.addressCalls.add(this.caller);
+                    if (s.args.length > 0) this.res.passesByRegister = true;
+                    for (const a of s.args) this.typeExpr(a, scope);
+                    return;
+                }
+                if (sym.kind !== "proc") throw new SemaError(`'${s.name}' is not a procedure or an ADDRESS variable`, s.pos);
                 if (sym.sig.params.length !== s.args.length) {
                     throw new SemaError(
                         `procedure '${s.name}' expects ${sym.sig.params.length} args, got ${s.args.length}`,
@@ -467,7 +496,7 @@ class Analyzer {
                 return;
             case "goto": {
                 const sym = s.address === undefined ? scope.lookup(s.label) : undefined;
-                const pointer = (sym?.kind === "var" || sym?.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+                const pointer = sym !== undefined && isPointer(sym);
                 if (s.address !== undefined || pointer) {
                     if (sym) this.res.symOf.set(s, sym);
                     if (enclosingProc?.interrupt !== undefined) {
@@ -479,23 +508,44 @@ class Analyzer {
                         );
                     }
                     if (enclosingProc) this.res.leaves.add(enclosingProc);
+                    if (pointer && enclosingProc && enclosingProc.params.length > 0) this.res.passesByRegister = true;
                     return;
                 }
                 if (!sym || sym.kind !== "label") {
                     throw new SemaError(`undefined label '${s.label}'`, s.pos);
                 }
-                // The main program can do without what is left on the stack, but
-                // an outer procedure still has to find its return address.
+                // What is left on the stack goes away at the label: the main
+                // program and each procedure know where their part begins.
                 const own = this.ownScopes(scope).some((x) => x.lookupLocal(s.label) === sym);
                 const inMain = sym.linkage === "external" || this.res.global.lookupLocal(s.label) === sym;
-                if (enclosingProc && inMain) this.res.unwinds.set(s, enclosingProc);
-                else if (!own) {
-                    throw new SemaError(`GO TO '${s.label}' would leave '${enclosingProc?.name}' for the procedure around it`, s.pos);
+                if (enclosingProc && inMain) this.res.unwinds.set(s, { from: enclosingProc, to: null });
+                else if (enclosingProc && !own) {
+                    const to = this.ownerOfLabel(s, sym, scope);
+                    this.res.unwinds.set(s, { from: enclosingProc, to });
+                    if (!this.res.stackOf.has(to)) {
+                        const slot: Decl = { kind: "decl", name: "RT_SP", type: { kind: "address" }, pos: s.pos };
+                        this.res.stackOf.set(to, slot);
+                        this.res.declsOf.get(to)!.push(slot);
+                    }
                 }
                 this.res.symOf.set(s, sym);
                 return;
             }
         }
+    }
+
+    // The procedure around `s` that has the label.  It is running whenever
+    // those inside it are, except for an interrupt, which can arrive at any time.
+    private ownerOfLabel(s: GotoStmt, label: Sym, scope: Scope): Proc {
+        for (let x: Scope | null = scope; x; x = x.parent) {
+            const owner = this.res.procs.find((p) => this.res.scopeOf.get(p) === x);
+            if (!owner) continue;
+            if (x.lookupLocal(s.label) === label) return owner;
+            if (owner.interrupt !== undefined) {
+                throw new SemaError(`GO TO '${s.label}' would leave INTERRUPT procedure '${owner.name}' for the procedure around it, which may not be running`, s.pos);
+            }
+        }
+        throw new Error("internal: label without a procedure");
     }
 
     // The scopes from here out to the one of the procedure or main program.
@@ -762,12 +812,22 @@ export function reenters(res: Resolution, caller: Proc | null, callee: Proc): bo
     return canReach(res, callee, caller) || (res.inInterrupt.has(caller) && res.outsideInterrupt.has(callee));
 }
 
+function isPointer(sym: Sym): boolean {
+    return (sym.kind === "var" || sym.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+}
+
+// The procedures `caller` may call, itself or through an address.
+export function calledBy(res: Resolution, caller: Proc | null): Iterable<Proc> {
+    const direct = res.calls.get(caller)?.keys() ?? [];
+    return res.addressCalls.has(caller) ? [...direct, ...res.byAddress] : direct;
+}
+
 // True if calling `from` can end up running `to` (a procedure reaches itself).
 export function canReach(res: Resolution, from: Proc, to: Proc, seen = new Set<Proc>()): boolean {
     if (from === to) return true;
     if (seen.has(from)) return false;
     seen.add(from);
-    for (const next of res.calls.get(from)?.keys() ?? []) {
+    for (const next of calledBy(res, from)) {
         if (canReach(res, next, to, seen)) return true;
     }
     return false;

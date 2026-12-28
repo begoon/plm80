@@ -122,7 +122,9 @@ export class Usage {
         const kinds = new Set([...ownNodes(parts)].map((n) => n.kind));
         // A procedure that jumps into the main program ends the loop at the call,
         // so every variable has to be in memory by then.  Labels let jumps in.
-        const lost = [...called].some((c) => this.unwinds(c));
+        const { callsAddress, labelTaken, publicLabels } = this.res;
+        const unknown = [...ownNodes(parts)].some((n) => callsAddress.has(n as CallStmt));
+        const lost = [...called].some((c) => this.unwinds(c)) || (unknown && (labelTaken || publicLabels));
         const setsStack = [...ownNodes(parts)].some((n) => n.kind === "assign" &&
             (n as AssignStmt).targets.some((t) => this.res.predeclared.get(t) === "STACKPTR"));
         const exits = kinds.has("goto") || kinds.has("return") || setsStack;
@@ -131,16 +133,21 @@ export class Usage {
 
     // May a call of `from` end in a GO TO into the main program?
     private unwinds(from: Proc): boolean {
-        const { unwinds, publicLabels, labelTaken, leaves } = this.res;
-        return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) ||
-            (publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p))) ||
-            (labelTaken && [...this.byProc.keys()].some((p) => (isElsewhere(p) || leaves.has(p)) && canReach(this.res, from, p)));
+        const { unwinds, publicLabels, labelTaken } = this.res;
+        return [...unwinds.values()].some(({ from: p }) => canReach(this.res, from, p) || this.callsBack(from, p)) ||
+            (publicLabels && [...this.byProc.keys()].some((p) => (p.linkage === "external" || this.res.addressCalls.has(p)) && canReach(this.res, from, p))) ||
+            (labelTaken && [...this.byProc.keys()].some((p) => this.goesOutside(p) && canReach(this.res, from, p)));
+    }
+
+    // Does it run code that is not known here?
+    private goesOutside(p: Proc): boolean {
+        return isElsewhere(p) || this.res.leaves.has(p) || this.res.addressCalls.has(p);
     }
 
     // Can `from` get to `to` through an external routine?  Such a routine may
     // call any procedure whose address is taken or that is PUBLIC.
     private callsBack(from: Proc, to: Proc): boolean {
-        const external = [...this.byProc.keys()].some((p) => (isElsewhere(p) || this.res.leaves.has(p)) && canReach(this.res, from, p));
+        const external = [...this.byProc.keys()].some((p) => this.goesOutside(p) && canReach(this.res, from, p));
         return external && [...this.res.addressTaken, ...this.res.procs.filter((p) => p.linkage === "public")].some((p) => canReach(this.res, p, to));
     }
 
@@ -152,6 +159,7 @@ export class Usage {
         };
         for (const node of ownNodes(items)) {
             touch(this.res.symOf.get(node as LValue & Node));
+            if (this.res.callsAddress.has(node as CallStmt)) for (const p of this.res.byAddress) called.add(p);
             const s = node as Item;
             if (s.kind === "iter") {
                 const counter = this.declOf(this.res.symOf.get(s));

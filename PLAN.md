@@ -81,9 +81,10 @@ Sections A to C are in the order suggested; the rest
 can be picked in any order.
 
 The CP/M figures come from 74 original sources (Intel tools, CP/M 2.2 and 3), of
-which 43 compile and assemble as they are, once their external names are given
+which 51 compile and assemble as they are, once their external names are given
 some address. Three tools of CP/M 2.2 were also run, on the simulator with a
-small file system, and do their job: `LOAD`, `STAT` and `SUBMIT`. The others
+small file system, and do their job: `LOAD` (also an older version, which jumps
+out of nested procedures), `STAT` and `SUBMIT`. The others
 stopped first at the causes counted here. A file can have more behind the first
 one. About ten can not be compiled by anyone: they are damaged copies, with
 missing quotes or stray characters, or lack a file they include.
@@ -106,9 +107,8 @@ after `ELSE` made the branch run always.
 - [ ] `CARRY`, `ZERO`, `SIGN`, `PARITY`, `PLUS`, `MINUS`, `SCL`, `SCR` (9 files, `PIP` among them).
       The hard one: they see the flags of the instruction before, so the order
       Intel's compiler generates matters, and the peephole pass must keep it
-- [ ] `CALL` through an address variable (4 files)
-- [ ] `GO TO` from a nested procedure to a label of the procedure around it (4
-      files, `BDOS` among them)
+- [x] `CALL` through an address variable
+- [x] `GO TO` from a nested procedure to a label of the procedure around it
 - [ ] `BASED` on a member of a structure, `BASED S.PTR` (2 files)
 - [ ] Labels that belong to their `DO` block instead of the whole procedure
 - [ ] `DATA` stored between the procedures, for programs that look for a

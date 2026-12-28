@@ -95,6 +95,16 @@ mon1: lda  mon1_f
 
 `REGS(...)` may be added, as for `AT`, and then no memory is involved.
 
+## `CALL` through an address
+
+`CALL P(X, Y);`, where `P` is an `ADDRESS` variable, passes the arguments as Intel's compiler does, for the procedure behind the address is not known: the first in `BC` and the second in `DE`, both as 16-bit values, so that a `BYTE` is in `C` or `E`. There can be at most two.
+
+A procedure of the program keeps its parameters in slots. If its address is taken, and the program passes arguments to some address, it gets a second entry in front, `rt_in_<name>`, which stores the registers in the slots. `.NAME` is then the address of that entry. Assembly code that is given such an address must pass the arguments in registers too. Procedures with `REGS(...)` have no such entry: they have to use `C` or `BC`, then `E` or `DE`.
+
+## `GO TO` a label of another procedure
+
+`GO TO L;` may lead from a nested procedure to a label of one around it, or of the main program. What the calls in between left on the stack is dropped: the procedure with the label saves its stack pointer on entry, in `<name>_rt_sp`, and the jump restores it. The main program does the same in `rt_sp`, unless `--stack` gives the value.
+
 ## `GO TO` an address
 
 `GO TO 5;` inside a procedure jumps to address 5. Before that it loads the procedure's parameters, with their current values, from their slots into the registers where Intel's compiler passes them: the first in `C` or `BC`, the second in `E` or `DE`. This makes the usual CP/M wrapper work. A procedure with more than two parameters can only `GO TO 0`, and an `INTERRUPT` procedure cannot jump to an address at all, because it would not return. `GO TO F;`, where `F` is an `ADDRESS` variable, does the same for the address in it.

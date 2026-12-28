@@ -84,7 +84,10 @@ class Codegen {
         this.ins("hlt");
 
         for (const proc of this.procs) {
-            if (isElsewhere(proc)) continue;
+            if (isElsewhere(proc)) {
+                if (this.hasEntry(proc)) { this.blank(); this.emitEntry(proc); }
+                continue;
+            }
             this.blank();
             this.emitProc(proc);
         }
@@ -164,7 +167,7 @@ class Codegen {
     // program sets STACKPTR.
     private planStack(): void {
         const used = new Set<Proc>(this.procs);
-        if (![...this.res.unwinds.values()].some((p) => used.has(p))) return;
+        if (![...this.res.unwinds.values()].some(({ from, to }) => to === null && used.has(from))) return;
         const moved = [...ownNodes(this.program.items)].some((n) => n.kind === "assign" &&
             (n as AssignStmt).targets.some((t) => this.isStackPtr(t)));
         if (this.opts.stack !== undefined && !moved) return;
@@ -180,10 +183,18 @@ class Codegen {
         this.ins("dad", "sp");
     }
 
+    // Where the running procedure or main program keeps its stack pointer, if it does.
+    private ownStackSlot(): string | null {
+        if (!this.currentProc) return this.stackSlot ? STACK_SLOT : null;
+        const slot = this.res.stackOf.get(this.currentProc);
+        return slot ? this.labels.ofDecl(slot) : null;
+    }
+
     // Stack pointer <- HL, which stays.
     private writeStackPtr(): void {
         this.ins("sphl");
-        if (this.stackSlot && !this.currentProc) this.ins("shld", STACK_SLOT);
+        const slot = this.ownStackSlot();
+        if (slot) this.ins("shld", slot);
     }
 
     private allDecls(): Decl[] { return [...this.res.declsOf.values()].flat(); }
@@ -214,6 +225,7 @@ class Codegen {
     }
 
     private emitProc(proc: Proc): void {
+        this.emitEntry(proc);
         this.currentProc = proc;
         this.label(this.labels.ofProc(proc));
         if (proc.interrupt !== undefined) {
@@ -221,9 +233,40 @@ class Codegen {
             this.currentProc = null;
             return;
         }
-        this.emitBody(proc.body);
+        this.emitProcBody(proc);
         if (!this.lastLineIsRet()) this.ins("ret");
         this.currentProc = null;
+    }
+
+    // A call through an address does not know the procedure's variables, so it
+    // passes parameters as Intel's compiler does: the first of two, or the only
+    // one, in BC, the last in DE.  A procedure whose address is taken has this
+    // entry in front to store them.
+    private hasEntry(proc: Proc): boolean {
+        return this.res.passesByRegister && this.res.addressTaken.has(proc) && !proc.regs &&
+            (proc.params.length === 1 || proc.params.length === 2);
+    }
+    private entryOf(proc: Proc): string {
+        const label = this.labels.ofProc(proc);
+        return this.hasEntry(proc) ? `rt_in_${label}` : label;
+    }
+    private emitEntry(proc: Proc): void {
+        if (!this.hasEntry(proc)) return;
+        this.label(this.entryOf(proc));
+        const scope = this.res.scopeOf.get(proc)!;
+        proc.params.forEach((name, i) => {
+            const sym = scope.lookupLocal(name)!, slot = this.labels.ofSym(sym);
+            const last = i === 1;
+            if ((sym as { decl: Decl }).decl.type.kind === "byte") {
+                this.ins("mov", "a", last ? "e" : "c");
+                this.ins("sta", slot);
+            } else {
+                if (last) this.ins("xchg");
+                else { this.ins("mov", "h", "b"); this.ins("mov", "l", "c"); }
+                this.ins("shld", slot);
+            }
+        });
+        if (isElsewhere(proc)) this.ins("jmp", this.labels.ofProc(proc));
     }
 
     // Saves the registers the body uses, or all of them if it calls anything.
@@ -231,7 +274,7 @@ class Codegen {
         const { out } = this;
         const end = this.interruptEnd = this.fresh("intend");
         this.out = [];
-        this.emitBody(proc.body);
+        this.emitProcBody(proc);
         const body = this.out;
         this.out = out;
         this.interruptEnd = null;
@@ -381,6 +424,7 @@ class Codegen {
             case "case": this.emitCase(s); return;
             case "call":
                 if (this.res.predeclared.has(s)) this.emitPredeclared(s);
+                else if (this.res.callsAddress.has(s)) this.emitAddressCall(s);
                 else this.emitCall(this.res.symOf.get(s), s.args, s.pos);
                 return;
             case "return":
@@ -414,8 +458,10 @@ class Codegen {
                     }
                     return;
                 }
-                if (this.res.unwinds.has(s)) {
-                    if (this.stackSlot) { this.ins("lhld", STACK_SLOT); this.ins("sphl"); }
+                const unwind = this.res.unwinds.get(s);
+                if (unwind) {
+                    if (unwind.to) { this.ins("lhld", this.labels.ofDecl(this.res.stackOf.get(unwind.to)!)); this.ins("sphl"); }
+                    else if (this.stackSlot) { this.ins("lhld", STACK_SLOT); this.ins("sphl"); }
                     else this.ins("lxi", "sp", hex16(this.opts.stack!));
                 }
                 this.ins("jmp", this.userLabel(s));
@@ -436,6 +482,12 @@ class Codegen {
             this.ins(byte ? "lda" : "lhld", this.labels.ofSym(sym));
             this.moveToReg(byte ? "byte" : "word", i === 0 ? (byte ? "C" : "BC") : byte ? "E" : "DE", proc.pos);
         }
+    }
+
+    private emitProcBody(proc: Proc): void {
+        const slot = this.ownStackSlot();
+        if (slot) { this.readStackPtr(); this.ins("shld", slot); }
+        this.emitBody(proc.body);
     }
 
     private emitBody(items: Item[]): void {
@@ -523,7 +575,7 @@ class Codegen {
             return;
         }
         if (this.isStackPtr(t)) {
-            const text = this.stackSlot && !this.currentProc ? null : this.constText(value, "word");
+            const text = this.ownStackSlot() ? null : this.constText(value, "word");
             if (text !== null) { this.ins("lxi", "sp", text); return; }
             this.evalValue(value, "word");
             this.writeStackPtr();
@@ -938,6 +990,28 @@ class Codegen {
         if (this.reg) this.ins("pop", "b");
     }
 
+    // CALL through a variable that holds the address.  Any procedure whose
+    // address is taken may be behind it, also one that is running now.
+    private emitAddressCall(s: CallStmt): void {
+        const target: Expr = { kind: "ref", name: s.name, pos: s.pos };
+        this.res.symOf.set(target, this.res.symOf.get(s)!);
+        const frames = [...this.res.byAddress].filter((p) => reenters(this.res, this.currentProc, p))
+            .map((p) => this.frameOf(p)).filter((f) => f !== null);
+        if (this.reg) this.ins("push", "b");
+        for (const f of frames) this.saveFrame(f);
+        // The arguments leave HL free, but may change the variable.
+        const simple = this.place(target);
+        const late = simple !== null && !s.args.some((a) => this.hasCall(a));
+        if (!late) { this.evalExpr(target, "word"); this.ins("push", "h"); }
+        this.emitRegArgs(s.args, s.args.map(() => "word"), (["BC", "DE"] as const).slice(0, s.args.length), s.pos);
+        if (late) this.ins("lhld", simple.label);
+        else this.ins("pop", "h");
+        this.usedRuntime.add("rt_call");
+        this.ins("call", "rt_call");
+        for (const f of frames.reverse()) this.restoreFrame(f, undefined);
+        if (this.reg) this.ins("pop", "b");
+    }
+
     // The memory of a procedure's own variables, which emitData lays out in one piece.
     private frameOf(proc: Proc): Frame | null {
         const own = this.res.declsOf.get(proc)!.filter(isFrameVar);
@@ -1251,7 +1325,7 @@ class Codegen {
             const known = this.fixedOffset(at);
             if (known === null) return null;
             label = offset(this.labels.ofDecl(at.decl), known);
-        } else label = this.labels.ofSym(sym);
+        } else label = sym.kind === "proc" ? this.entryOf(sym.proc) : this.labels.ofSym(sym);
         return want === "byte" ? `low(${label})` : label;
     }
 
@@ -2232,7 +2306,7 @@ function usedPairs(code: Line[]): string[] {
         if (l.kind !== "op") continue;
         if (l.op === "call") return pairs;
         if (!KEEPS_PSW.has(l.op) || l.args.includes("a")) used.add("psw");
-        if (["lhld", "shld", "dad", "xchg", "pchl"].includes(l.op)) used.add("h");
+        if (["lhld", "shld", "dad", "xchg", "pchl", "sphl"].includes(l.op)) used.add("h");
         if (l.op === "xchg") used.add("d");
         for (const [pair, names] of [["b", ["b", "c"]], ["d", ["d", "e"]], ["h", ["h", "l", "m"]]] as const) {
             if (l.args.some((a) => (names as readonly string[]).includes(a))) used.add(pair);

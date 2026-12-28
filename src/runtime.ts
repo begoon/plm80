@@ -13,6 +13,9 @@
     rt_move and rt_time describe their own.                             */
 
 export const RUNTIME: Record<string, string> = {
+    // Call the address in HL.
+    rt_call: `rt_call:
+    pchl`,
     // Copy BC bytes from HL to DE, lowest address first.
     // B and C count separately: 39 cycles a byte.
     rt_move: `rt_move:
