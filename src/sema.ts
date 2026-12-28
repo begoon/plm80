@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, CpuStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
+    AssignStmt, CallStmt, CpuStmt, Decl, Expr, Item, LValue, Member, MemberRef, PlmType, Proc,
     Program, Stmt,
 } from "./ast.ts";
 
@@ -59,7 +59,17 @@ export type Resolution = {
     // outside; some are in both.
     inInterrupt: Set<Proc>;
     outsideInterrupt: Set<Proc>;
+    // Uses of the predeclared procedures DEC, MOVE and TIME.
+    predeclared: Map<Expr | CallStmt, Predeclared>;
+    // Values of LENGTH, LAST and SIZE.
+    constOf: Map<Expr, number>;
 };
+
+// These names are not reserved: a program may declare its own instead.
+export type Predeclared = "DEC" | "MOVE" | "TIME";
+const PREDECLARED_CALLS = new Map<string, { name: Predeclared; args: number }>([
+    ["MOVE", { name: "MOVE", args: 3 }], ["TIME", { name: "TIME", args: 1 }],
+]);
 
 export class SemaError extends Error {
     constructor(message: string, readonly pos: Pos) {
@@ -78,6 +88,8 @@ export function analyze(program: Program): Resolution {
         addressTaken: new Set(),
         inInterrupt: new Set(),
         outsideInterrupt: new Set(),
+        predeclared: new Map(),
+        constOf: new Map(),
         baseOf: new Map(),
         memberOf: new Map(),
     };
@@ -364,6 +376,13 @@ class Analyzer {
                 return;
             case "call": {
                 const sym = scope.lookup(s.name);
+                const known = sym ? undefined : PREDECLARED_CALLS.get(s.name);
+                if (known) {
+                    this.checkArgCount(s, known.args);
+                    this.res.predeclared.set(s, known.name);
+                    for (const a of s.args) this.typeExpr(a, scope);
+                    return;
+                }
                 if (!sym) throw new SemaError(`undefined procedure '${s.name}'`, s.pos);
                 if (sym.kind !== "proc") throw new SemaError(`'${s.name}' is not a procedure`, s.pos);
                 if (sym.sig.params.length !== s.args.length) {
@@ -447,6 +466,54 @@ class Analyzer {
         return member.type.kind === "array" ? member.type.element : member.type.kind;
     }
 
+    private checkArgCount(call: { name: string; args: Expr[]; pos: Pos }, n: number): void {
+        if (call.args.length !== n) {
+            throw new SemaError(`${call.name} takes ${n} argument${n === 1 ? "" : "s"}, got ${call.args.length}`, call.pos);
+        }
+    }
+
+    // DEC(sum), LENGTH(array), LAST(array) and SIZE(variable).
+    private predeclaredFunction(e: Extract<Expr, { kind: "call" }>, scope: Scope): ResolvedType | null {
+        if (!["DEC", "LENGTH", "LAST", "SIZE"].includes(e.name)) return null;
+        this.checkArgCount(e, 1);
+        const arg = e.args[0]!;
+        if (e.name === "DEC") {
+            this.typeExpr(arg, scope);
+            this.res.predeclared.set(e, "DEC");
+            return { kind: "byte" };
+        }
+        const { count, unit } = this.extent(arg, scope);
+        if (e.name !== "SIZE" && count === null) throw new SemaError(`${e.name} needs an array`, arg.pos);
+        const value = e.name === "SIZE" ? (count ?? 1) * unit : e.name === "LENGTH" ? count! : count! - 1;
+        this.res.constOf.set(e, value);
+        return { kind: value > 0xff ? "word" : "byte" };
+    }
+
+    // Number of elements (null if not an array) and bytes in each.  The
+    // argument is only described, never evaluated, so it is not resolved.
+    private extent(e: Expr, scope: Scope): { count: number | null; unit: number } {
+        if (e.kind !== "ref" && e.kind !== "call" && e.kind !== "index" && e.kind !== "member") {
+            throw new SemaError(`expected the name of a variable`, e.pos);
+        }
+        const sym = scope.lookup(e.name);
+        if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
+        if (sym.kind !== "var" && sym.kind !== "param") throw new SemaError(`'${e.name}' is not a variable`, e.pos);
+        const whole = extentOf(sym.decl.type);
+        if (e.kind === "ref") return whole;
+        if (e.kind === "member") {
+            const { type } = sym.decl;
+            if (type.kind !== "struct") throw new SemaError(`'${e.name}' is not a STRUCTURE`, e.pos);
+            const member = type.members.find((m) => m.name === e.member);
+            if (!member) throw new SemaError(`structure '${e.name}' has no member '${e.member}'`, e.pos);
+            const all = extentOf(member.type);
+            if (!e.memberIndex) return all;
+            if (all.count === null) throw new SemaError(`member '${e.member}' is not an array`, e.pos);
+            return { count: null, unit: all.unit };
+        }
+        if (whole.count === null) throw new SemaError(`'${e.name}' is not an array`, e.pos);
+        return { count: null, unit: whole.unit };
+    }
+
     private typeExpr(e: Expr, scope: Scope): ResolvedType {
         const cached = this.res.typeOf.get(e);
         if (cached) return cached;
@@ -493,6 +560,8 @@ class Analyzer {
             }
             case "call": {
                 const sym = scope.lookup(e.name);
+                const predeclared = sym ? null : this.predeclaredFunction(e, scope);
+                if (predeclared) return predeclared;
                 if (!sym) throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
                 this.res.symOf.set(e, sym);
                 if (sym.kind === "var" || sym.kind === "param") {
@@ -579,6 +648,15 @@ export function canReach(res: Resolution, from: Proc, to: Proc, seen = new Set<P
         if (canReach(res, next, to, seen)) return true;
     }
     return false;
+}
+
+function extentOf(t: PlmType): { count: number | null; unit: number } {
+    switch (t.kind) {
+        case "byte": return { count: null, unit: 1 };
+        case "word": case "address": return { count: null, unit: 2 };
+        case "array": return { count: t.size, unit: t.element === "byte" ? 1 : 2 };
+        case "struct": return { count: t.count ?? null, unit: t.stride };
+    }
 }
 
 function scalarOf(t: PlmType, pos: Pos, allowScalarOnly: boolean): ScalarKind {

@@ -2,8 +2,7 @@ import { asm } from "asm8080";
 import { compile } from "../src/compile.ts";
 
 /*  Minimal Intel 8080 simulator for tests: runs a program to HLT and
-    counts cycles.  No I/O; the auxiliary carry flag is not modelled, so DAA is
-    rejected.  Interrupts can be made to arrive at a chosen rate, and must
+    counts cycles.  No I/O.  Interrupts can be made to arrive at a chosen rate, and must
     leave every register and flag as it was.                                        */
 
 export type Run = {
@@ -43,7 +42,7 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
     const r = new Uint8Array(8); // B C D E H L - A
     let pc = 0, sp = 0, cycles = 0;
     let enabled = false, due = Infinity, taken = 0;
-    let cy = 0, zf = 0, sf = 0, pf = 0;
+    let ac = 0, cy = 0, zf = 0, sf = 0, pf = 0;
 
     const rb = (a: number): number => mem[a & 0xffff]!;
     const wb = (a: number, v: number): void => { mem[a & 0xffff] = v; };
@@ -73,11 +72,15 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
     const alu = (op: number, v: number): void => {
         const a = r[A]!;
         const t = [a + v, a + v + cy, a - v, a - v - cy, a & v, a ^ v, a | v, a - v][op]!;
+        // Subtraction adds the complement; ANA takes the OR of both bits 3.
+        if (op < 2) ac = ((a & 15) + (v & 15) + (op === 1 ? cy : 0)) >> 4;
+        else if (op < 4 || op === 7) ac = (a & 15) - (v & 15) - (op === 3 ? cy : 0) >= 0 ? 1 : 0;
+        else ac = op === 4 ? ((a | v) >> 3) & 1 : 0;
         cy = t < 0 || t > 0xff ? 1 : 0;
         flags(t);
         if (op !== 7) r[A] = t;
     };
-    const state = (): string => `b..a=${[...r].join(",")} sp=${sp} cy=${cy} z=${zf} s=${sf} p=${pf}`;
+    const state = (): string => `b..a=${[...r].join(",")} sp=${sp} cy=${cy} ac=${ac} z=${zf} s=${sf} p=${pf}`;
     let interrupted: { sp: number; state: string } | null = null;
     const cond = (c: number): boolean => {
         const f = [zf, cy, pf, sf][c >> 1]!;
@@ -108,8 +111,8 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
             else if (lo === 9) { const t = hl() + pair(rp); cy = t >> 16; setPair(2, t & 0xffff); }
             else if (lo === 3) setPair(rp, (pair(rp) + 1) & 0xffff);
             else if (lo === 11) setPair(rp, (pair(rp) - 1) & 0xffff);
-            else if (s === 4) { const v = (get(d) + 1) & 0xff; set(d, v); flags(v); }
-            else if (s === 5) { const v = (get(d) - 1) & 0xff; set(d, v); flags(v); }
+            else if (s === 4) { const v = (get(d) + 1) & 0xff; set(d, v); flags(v); ac = (v & 15) === 0 ? 1 : 0; }
+            else if (s === 5) { const v = (get(d) - 1) & 0xff; set(d, v); flags(v); ac = (v & 15) === 15 ? 0 : 1; }
             else if (s === 6) set(d, imm8());
             else {
                 const a = r[A]!, c = cy;
@@ -125,6 +128,12 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
                     case 0x0f: cy = a & 1; r[A] = (a >> 1) | (cy << 7); break;
                     case 0x17: cy = a >> 7; r[A] = (a << 1) | c; break;
                     case 0x1f: cy = a & 1; r[A] = (a >> 1) | (c << 7); break;
+                    case 0x27: {
+                        const low = (a & 15) > 9 || ac === 1, high = (a >> 4) + ((a & 15) > 9 ? 1 : 0) > 9 || cy === 1;
+                        alu(0, (low ? 6 : 0) + (high ? 0x60 : 0));
+                        cy = high ? 1 : 0;
+                        break;
+                    }
                     case 0x2f: r[A] = ~a; break;
                     case 0x37: cy = 1; break;
                     case 0x3f: cy ^= 1; break;
@@ -153,13 +162,13 @@ export function runAsm(text: string, maxCycles = 5_000_000, interrupts?: Interru
             if (cond(d)) { cycles += 6; push(pc); pc = t; }
         } else if ((op & 15) === 5) {
             cycles += 11;
-            push(rp === 3 ? (r[A]! << 8) | (sf << 7) | (zf << 6) | (pf << 2) | 2 | cy : pair(rp));
+            push(rp === 3 ? (r[A]! << 8) | (sf << 7) | (zf << 6) | (ac << 4) | (pf << 2) | 2 | cy : pair(rp));
         } else if ((op & 15) === 1) {
             cycles += 10;
             const v = pop();
             if (rp === 3) {
                 r[A] = v >> 8;
-                sf = (v >> 7) & 1; zf = (v >> 6) & 1; pf = (v >> 2) & 1; cy = v & 1;
+                sf = (v >> 7) & 1; zf = (v >> 6) & 1; ac = (v >> 4) & 1; pf = (v >> 2) & 1; cy = v & 1;
             } else setPair(rp, v);
         } else {
             switch (op) {

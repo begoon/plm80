@@ -213,3 +213,16 @@ test("procedures and interrupts must not disturb each other", () => {
     expect(() => run(tick("ENABLE;"))).toThrow(/ENABLE in 'TICK'/);
     expect(() => run(`WAIT: PROCEDURE; HALT; END WAIT; ${tick("CALL WAIT;")}`)).toThrow(/HALT in 'WAIT'/);
 });
+
+test("predeclared procedures check their arguments", () => {
+    const d = "DECLARE X BYTE; DECLARE A BYTE(3); DECLARE S STRUCTURE (B BYTE);";
+    expect(() => run(`${d} X = LENGTH(X);`)).toThrow(/needs an array/);
+    expect(() => run(`${d} X = LAST(A(1));`)).toThrow(/needs an array/);
+    expect(() => run(`${d} X = SIZE(1);`)).toThrow(/name of a variable/);
+    expect(() => run(`${d} X = SIZE(Y);`)).toThrow(/undefined identifier 'Y'/);
+    expect(() => run(`${d} X = SIZE(S.C);`)).toThrow(/no member 'C'/);
+    expect(() => run(`${d} X = SIZE(X, X);`)).toThrow(/takes 1 argument, got 2/);
+    expect(() => run(`${d} CALL MOVE(1, .A);`)).toThrow(/takes 3 arguments, got 2/);
+    expect(() => run(`${d} CALL DEC(1);`)).toThrow(/undefined procedure/);
+    expect(() => run(`${d} X = TIME(1);`)).toThrow(/undefined identifier/);
+});

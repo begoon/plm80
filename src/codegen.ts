@@ -1,6 +1,6 @@
 import type { Pos } from "./token.ts";
 import type {
-    AssignStmt, BinOp, CaseStmt, Decl, Expr, IfStmt, Item, IterStmt, LValue, ParamReg, PlmType, Proc,
+    AssignStmt, BinOp, CallStmt, CaseStmt, Decl, Expr, IfStmt, Item, IterStmt, LValue, ParamReg, PlmType, Proc,
     Program, Stmt, WhileStmt,
 } from "./ast.ts";
 import { cost, format, op, parseAsm, type Line } from "./asm.ts";
@@ -303,7 +303,10 @@ class Codegen {
             case "while": this.emitWhile(s); return;
             case "iter": this.emitIter(s); return;
             case "case": this.emitCase(s); return;
-            case "call": this.emitCall(s.name, s.args, s.pos); return;
+            case "call":
+                if (this.res.predeclared.has(s)) this.emitPredeclared(s);
+                else this.emitCall(s.name, s.args, s.pos);
+                return;
             case "return":
                 this.spill();
                 if (s.value) this.evalValue(s.value, this.procReturnType());
@@ -752,6 +755,39 @@ class Codegen {
         if (this.reg) this.ins("pop", "b");
     }
 
+    // CALL MOVE(count, source, destination) and CALL TIME(n).
+    private emitPredeclared(s: CallStmt): void {
+        if (this.res.predeclared.get(s) === "TIME") {
+            this.evalValue(s.args[0]!, "byte");
+            this.callRuntime("rt_time");
+            return;
+        }
+        if (this.reg) this.ins("push", "b");
+        this.emitRegArgs(s.args, ["word", "word", "word"], ["BC", "HL", "DE"], s.pos);
+        this.usedRuntime.add("rt_move");
+        this.ins("call", "rt_move");
+        if (this.reg) this.ins("pop", "b");
+    }
+
+    // A <- the sum of two bytes of packed decimal digits.  DAA looks at the
+    // carries of the addition, so nothing may come between the two; INR is not
+    // good enough because it leaves the carry flag alone.
+    private emitDecimal(sum: Expr): void {
+        if (sum.kind !== "bin" || sum.op !== "+") {
+            this.evalExpr(sum, "byte");
+            this.ins("ora", "a");       // clears both carries
+        } else {
+            const swap = this.fold(sum.lhs, "byte") !== null;
+            const [lhs, rhs] = swap ? [sum.rhs, sum.lhs] : [sum.lhs, sum.rhs];
+            const n = this.fold(rhs, "byte");
+            if (n !== null) {
+                this.evalExpr(lhs, "byte");
+                this.ins("adi", hex8(n));
+            } else this.ins("add", this.operandsByte(lhs, rhs));
+        }
+        this.ins("daa");
+    }
+
     // Arguments go to the callee's static slots.  When a later argument calls
     // back into the callee, the earlier values wait on the stack instead.
     private emitSlotArgs(proc: Proc, args: Expr[], widths: Width[]): void {
@@ -846,6 +882,10 @@ class Codegen {
         const cut = (v: number, w: Width = want): number => v & (w === "byte" ? 0xff : 0xffff);
         switch (e.kind) {
             case "num": return cut(e.value);
+            case "call": {
+                const v = this.res.constOf.get(e);
+                return v === undefined ? null : cut(v);
+            }
             case "un": {
                 const v = this.fold(e.arg, this.widthOf(e.arg) === "word" ? "word" : want);
                 if (v === null) return null;
@@ -970,6 +1010,7 @@ class Codegen {
 
     // Could evaluating `e` call a procedure (or, if given, reach `target`)?
     private hasCall(e: Expr, target?: Proc): boolean {
+        if (this.res.constOf.has(e)) return false;
         switch (e.kind) {
             case "num": case "str": return false;
             case "addrOf": return this.addressed(e)?.terms.some((t) => this.hasCall(t.index, target)) ?? false;
@@ -1098,6 +1139,11 @@ class Codegen {
         switch (e.kind) {
             case "ref":
             case "call": {
+                if (e.kind === "call" && this.res.predeclared.has(e)) {
+                    this.emitDecimal(e.args[0]!);
+                    this.convert("byte", want);
+                    return;
+                }
                 const sym = this.res.symOf.get(e);
                 if (sym?.kind !== "proc") throw new CodegenError(`'${e.name}' has no value`, e.pos);
                 this.emitCall(e.name, e.kind === "call" ? e.args : [], e.pos);

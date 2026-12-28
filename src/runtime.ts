@@ -9,9 +9,43 @@
                 clobbers A/B/C/D/E/flags
       word op:  input  HL = lhs, DE = rhs
                 output HL = result
-                clobbers A/BC/DE/HL/flags                              */
+                clobbers A/BC/DE/HL/flags
+    rt_move and rt_time describe their own.                             */
 
 export const RUNTIME: Record<string, string> = {
+    // Copy BC bytes from HL to DE, lowest address first.
+    // B and C count separately: 39 cycles a byte.
+    rt_move: `rt_move:
+    mov  a, b
+    ora  c
+    rz
+    dcx  b
+    inr  b
+    inr  c
+rt_move_loop:
+    mov  a, m
+    stax d
+    inx  h
+    inx  d
+    dcr  c
+    jnz  rt_move_loop
+    dcr  b
+    jnz  rt_move_loop
+    ret`,
+
+    // Wait A times 202 cycles, which is 100 us at 2 MHz.
+    rt_time: `rt_time:
+    ora  a
+    rz
+rt_time_loop:
+    mvi  b, 12
+rt_time_unit:
+    dcr  b
+    jnz  rt_time_unit
+    dcr  a
+    jnz  rt_time_loop
+    ret`,
+
     // A = (A * B) & 0xFF   -- shift-and-add, MSB-first on the multiplier (C).
     rt_mul8: `rt_mul8:
     mov  c, a

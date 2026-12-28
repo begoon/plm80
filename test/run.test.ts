@@ -497,3 +497,54 @@ describe("interrupts", () => {
         expect(r.word(R)).toBe(500500 & 0xffff);
     });
 });
+
+describe("predeclared procedures", () => {
+    test("LENGTH, LAST and SIZE", () => {
+        const vars = `DECLARE BUF BYTE(300); DECLARE D ADDRESS(4); DECLARE P ADDRESS; DECLARE T BASED P (6) BYTE;
+            DECLARE S(5) STRUCTURE (A BYTE, W ADDRESS(3)); DECLARE ONE STRUCTURE (A BYTE, W ADDRESS(3));`;
+        const want: [string, number][] = [
+            ["LENGTH(BUF)", 300], ["LAST(BUF)", 299], ["SIZE(BUF)", 300], ["LENGTH(D)", 4], ["LAST(D)", 3], ["SIZE(D)", 8],
+            ["SIZE(D(1))", 2], ["SIZE(X)", 1], ["SIZE(P)", 2], ["LENGTH(T)", 6], ["LENGTH(S)", 5], ["SIZE(S)", 35], ["SIZE(S(2))", 7],
+            ["SIZE(ONE)", 7], ["LENGTH(S.W)", 3], ["LENGTH(S(1).W)", 3], ["SIZE(S.W)", 6], ["SIZE(S(1).W(2))", 2], ["SIZE(ONE.A)", 1],
+        ];
+        for (const [e, n] of want) expect([e, word(`${vars} R = ${e};`)]).toEqual([e, n]);
+        expect(word(`${vars} DO X = 0 TO LAST(D); D(X) = X * 3; END; R = D(3) * 100 + D(1);`)).toBe(903);
+        const asm = compile(`${vars} P = SIZE(S) * 2 + LAST(D);`);
+        expect(asm).toMatch(/lxi\s+h, 0049h/);
+    });
+    test("DEC adds every pair of two-digit numbers", () => {
+        const r = runPlm(`DECLARE T BYTE(10000) AT (4000H); DECLARE (I, J, A, B) BYTE; DECLARE K ADDRESS;
+            K = 0; A = 0;
+            DO I = 0 TO 99; B = 0; DO J = 0 TO 99; T(K) = DEC(A + B); K = K + 1; B = DEC(B + 1); END; A = DEC(1 + A); END;`,
+            20_000_000);
+        const bcd = (n: number): number => Math.floor(n / 10) * 16 + n % 10;
+        const want = Array.from({ length: 10000 }, (_, k) => bcd((Math.floor(k / 100) + k % 100) % 100));
+        expect([...r.mem.subarray(0x4000, 0x4000 + 10000)]).toEqual(want);
+    });
+    test("DEC of anything else adjusts the value", () => {
+        expect(byte(`X = 1AH; Q = DEC(X);`)).toBe(0x20);
+        expect(byte(`X = 0FFH; Y = X + X; X = 12H; Q = DEC(X);`)).toBe(0x12);
+    });
+    test("MOVE copies exactly the bytes asked for", () => {
+        for (const n of [0, 1, 2, 255, 256, 257, 512, 700]) {
+            const r = runPlm(`DECLARE A BYTE(800) AT (4000H); DECLARE B BYTE(800) AT (5000H); DECLARE (I, N) ADDRESS;
+                DO I = 0 TO LAST(A); A(I) = LOW(I * 7) OR 1; END; N = ${n};
+                CALL MOVE(N, .A, .B(1));`);
+            const src = [...r.mem.subarray(0x4000, 0x4000 + n)];
+            expect([n, ...r.mem.subarray(0x5000, 0x5000 + 801)]).toEqual([n, 0, ...src, ...Array(800 - n).fill(0)]);
+        }
+    });
+    test("MOVE inside a loop keeps the loop's variable", () => {
+        expect(word(`DECLARE A BYTE(8); DO X = 0 TO 7; A(X) = X; END; W = 0;
+            DO X = 0 TO 3; CALL MOVE(X, .A(X), .A); W = W + X + X + X + A(0); END; R = W;`)).toBe(18 + 0 + 1 + 2 + 3);
+    });
+    test("TIME waits 200 cycles a unit, give or take 1%", () => {
+        const cycles = (n: number): number => runPlm(`DECLARE N BYTE; N = ${n}; CALL TIME(N);`).cycles;
+        expect(cycles(0)).toBeLessThan(150);
+        for (const n of [1, 10, 255]) expect(Math.abs(cycles(n) - cycles(0) - 200 * n)).toBeLessThanOrEqual(2 * n + 10);
+    });
+    test("a program's own declarations win", () => {
+        expect(word(`MOVE: PROCEDURE (N); DECLARE N BYTE; R = N; END MOVE; CALL MOVE(5);`)).toBe(5);
+        expect(word(`DECLARE SIZE ADDRESS; DECLARE LAST BYTE(3); SIZE = 7; LAST(1) = 4; R = SIZE * 10 + LAST(1);`)).toBe(74);
+    });
+});

@@ -33,6 +33,13 @@ const ST_INIT = (): string => ST.map((s) => [s.B, s.W, ...s.N].join(", ")).join(
 const ST_DECL = `
         DECLARE PTR ADDRESS; DECLARE PST BASED PTR (4) STRUCTURE (B BYTE, W ADDRESS, N(3) BYTE);`;
 
+// What ADD and DAA make of two bytes.
+function decimalSum(x: number, y: number): number {
+    let sum = x + y;
+    if ((sum & 15) > 9 || (x & 15) + (y & 15) > 15) sum += 6;
+    return (sum > 0x9f || x + y > 0xff ? sum + 0x60 : sum) & 0xff;
+}
+
 function gen(rand: (n: number) => number, depth: number): Node {
     const pick = <T>(xs: readonly T[]): T => xs[rand(xs.length)]!;
     const leaf = (): Node => {
@@ -56,8 +63,18 @@ function gen(rand: (n: number) => number, depth: number): Node {
         }
     };
     if (depth === 0) return leaf();
-    const kind = rand(13);
+    const kind = rand(14);
     if (kind === 0) return leaf();
+    if (kind === 13) {
+        if (rand(3) === 0) {
+            const [text, value] = pick([
+                ["LENGTH(BA)", 8], ["LAST(WA)", 7], ["SIZE(WA)", 16], ["SIZE(ST)", 24], ["LENGTH(PST.N)", 3], ["SIZE(U)", 2],
+            ] as const);
+            return { text, width: 8, eval: () => value };
+        }
+        const x = gen(rand, depth - 1), y = gen(rand, depth - 1);
+        return { text: `DEC(${x.text} + ${y.text})`, width: 8, eval: () => decimalSum(x.eval(8), y.eval(8)) };
+    }
     if (kind === 1) {
         const wide = rand(2) === 1, table = wide ? WA : BA;
         const off = rand(4), name = pick(["I", "J"] as const), i = { I: 1, J: 4 }[name];
@@ -240,6 +257,13 @@ function genStmt(rand: (n: number) => number, depth: number, loops: number): Ste
             },
         };
     }
+    if (rand(12) === 0) {
+        const n = pick([0, 1, 3, 4]), from = rand(4), to = rand(4), count = pick([String(n), `N${n}`, `(N${n} + N0)`]);
+        return {
+            text: `CALL MOVE(${count}, .BA(${from}), .BA(${to === 1 ? "I" : to}));`,
+            run: () => { for (let i = 0; i < n; i++) BA[to + i] = BA[from + i]!; },
+        };
+    }
     switch (depth > 0 ? rand(10) : rand(6)) {
         case 0: case 1: {
             const t = pick(B_NAMES), e = value();
@@ -378,7 +402,7 @@ test(`${CASES} random programs match the reference interpreter`, () => {
         // change what they compute.
         const gap = 1 + rand(120), interrupted = rand(4) === 0;
         const outcome = (source: string, interrupts?: Interrupts): unknown => {
-            const r = runPlm(source, 50_000_000, interrupts);
+            const r = runPlm(source, interrupts ? 1_000_000_000 : 50_000_000, interrupts);     // the handler can take 99% of the time
             const words = (at: number, k: number): number[] => Array.from({ length: k }, (_, i) => r.word(at + 2 * i));
             if (interrupts) expect([where, r.word(0xe100)]).toEqual([where, r.interrupts]);
             return [...words(0xe000, 6), ...r.mem.subarray(0xe010, 0xe018), ...words(0xe020, 8), ...r.mem.subarray(0xe040, 0xe058)];

@@ -58,7 +58,7 @@ Sema enforces register width matches param type; `REGS` without `AT` is a parse 
 
 Width rule: arithmetic is 16-bit if either operand is a word or a word result is wanted, else 8-bit; comparisons look only at their own operands. `/` and `MOD` are never narrowed.
 
-Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`.
+Expressions: `+ - * / MOD AND OR XOR NOT`, comparisons `= <> < > <= >=`, unary `-` and `+`, built-ins `LOW(x)` / `HIGH(x)` / `SHR(x,n)` / `SHL(x,n)` / `ROR(x,n)` / `ROL(x,n)`. Predeclared but not reserved (a declaration wins): `LENGTH` / `LAST` / `SIZE` (folded, `res.constOf`), `DEC(a + b)`, `CALL MOVE`, `CALL TIME` (`res.predeclared`).
 
 **Codegen gaps raising `CodegenError`:** string expressions (except as INITIAL values for byte arrays).
 
