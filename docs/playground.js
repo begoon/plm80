@@ -2429,6 +2429,11 @@ function analyze(program) {
     baseOf: new Map,
     leaves: new Set,
     unwinds: new Map,
+    stackOf: new Map,
+    addressCalls: new Set,
+    callsAddress: new Set,
+    byAddress: new Set,
+    passesByRegister: false,
     publicLabels: false,
     labelTaken: false,
     memberOf: new Map
@@ -2451,6 +2456,13 @@ class Analyzer {
     this.hoist(p.items, this.res.global, null);
     this.walkItems(p.items, this.res.global, null);
     this.checkRecursion();
+    if (this.res.addressCalls.size > 0) {
+      for (const q of [...this.res.addressTaken, ...this.res.procs.filter((q) => q.linkage === "public")]) {
+        if (q.interrupt === undefined)
+          this.res.byAddress.add(q);
+      }
+    }
+    this.checkReentrant();
     this.checkInterrupts(p);
   }
   checkInterrupts(p) {
@@ -2472,7 +2484,7 @@ class Analyzer {
       byNumber.set(proc.interrupt, proc);
     }
     reach(inInterrupt, byNumber.values());
-    reach(outsideInterrupt, this.res.calls.get(null)?.keys() ?? []);
+    reach(outsideInterrupt, calledBy(this.res, null));
     reach(outsideInterrupt, [...this.res.addressTaken].filter((q) => q.interrupt === undefined));
     reach(outsideInterrupt, procs.filter((q) => q.linkage === "public" && q.interrupt === undefined));
     if (isLibrary(p)) {
@@ -2510,7 +2522,6 @@ class Analyzer {
         throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
       }
     }
-    this.checkReentrant();
   }
   checkReentrant() {
     const ownerOf = new Map;
@@ -2528,14 +2539,13 @@ class Analyzer {
       if (node.kind !== "call")
         continue;
       const callee = this.res.symOf.get(node);
-      if (callee?.kind !== "proc")
-        continue;
+      const callees = callee?.kind === "proc" ? [callee.proc] : this.res.callsAddress.has(node) ? [...this.res.byAddress] : [];
       for (const arg of ownNodes(node.args)) {
         if (arg.kind !== "addrOf")
           continue;
         const sym = this.res.symOf.get(arg);
         const owner = sym?.kind === "var" || sym?.kind === "param" ? ownerOf.get(sym.decl) : undefined;
-        if (owner && canReach(this.res, callee.proc, owner)) {
+        if (owner && callees.some((c) => canReach(this.res, c, owner))) {
           throw new SemaError(`cannot pass the address of '${arg.name}' to a call that runs '${owner.name}' again; use a global variable`, arg.pos);
         }
       }
@@ -2763,8 +2773,20 @@ class Analyzer {
         }
         if (!sym)
           throw new SemaError(`undefined procedure '${s.name}'`, s.pos);
+        if (isPointer(sym)) {
+          if (s.args.length > 2)
+            throw new SemaError(`a CALL through an address passes at most two arguments, in BC and DE`, s.pos);
+          this.res.symOf.set(s, sym);
+          this.res.callsAddress.add(s);
+          this.res.addressCalls.add(this.caller);
+          if (s.args.length > 0)
+            this.res.passesByRegister = true;
+          for (const a of s.args)
+            this.typeExpr(a, scope);
+          return;
+        }
         if (sym.kind !== "proc")
-          throw new SemaError(`'${s.name}' is not a procedure`, s.pos);
+          throw new SemaError(`'${s.name}' is not a procedure or an ADDRESS variable`, s.pos);
         if (sym.sig.params.length !== s.args.length) {
           throw new SemaError(`procedure '${s.name}' expects ${sym.sig.params.length} args, got ${s.args.length}`, s.pos);
         }
@@ -2791,7 +2813,7 @@ class Analyzer {
         return;
       case "goto": {
         const sym = s.address === undefined ? scope.lookup(s.label) : undefined;
-        const pointer = (sym?.kind === "var" || sym?.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+        const pointer = sym !== undefined && isPointer(sym);
         if (s.address !== undefined || pointer) {
           if (sym)
             this.res.symOf.set(s, sym);
@@ -2803,6 +2825,8 @@ class Analyzer {
           }
           if (enclosingProc)
             this.res.leaves.add(enclosingProc);
+          if (pointer && enclosingProc && enclosingProc.params.length > 0)
+            this.res.passesByRegister = true;
           return;
         }
         if (!sym || sym.kind !== "label") {
@@ -2811,14 +2835,33 @@ class Analyzer {
         const own = this.ownScopes(scope).some((x) => x.lookupLocal(s.label) === sym);
         const inMain = sym.linkage === "external" || this.res.global.lookupLocal(s.label) === sym;
         if (enclosingProc && inMain)
-          this.res.unwinds.set(s, enclosingProc);
-        else if (!own) {
-          throw new SemaError(`GO TO '${s.label}' would leave '${enclosingProc?.name}' for the procedure around it`, s.pos);
+          this.res.unwinds.set(s, { from: enclosingProc, to: null });
+        else if (enclosingProc && !own) {
+          const to = this.ownerOfLabel(s, sym, scope);
+          this.res.unwinds.set(s, { from: enclosingProc, to });
+          if (!this.res.stackOf.has(to)) {
+            const slot = { kind: "decl", name: "RT_SP", type: { kind: "address" }, pos: s.pos };
+            this.res.stackOf.set(to, slot);
+            this.res.declsOf.get(to).push(slot);
+          }
         }
         this.res.symOf.set(s, sym);
         return;
       }
     }
+  }
+  ownerOfLabel(s, label, scope) {
+    for (let x = scope;x; x = x.parent) {
+      const owner = this.res.procs.find((p) => this.res.scopeOf.get(p) === x);
+      if (!owner)
+        continue;
+      if (x.lookupLocal(s.label) === label)
+        return owner;
+      if (owner.interrupt !== undefined) {
+        throw new SemaError(`GO TO '${s.label}' would leave INTERRUPT procedure '${owner.name}' for the procedure around it, which may not be running`, s.pos);
+      }
+    }
+    throw new Error("internal: label without a procedure");
   }
   ownScopes(scope) {
     return scope.kind === "block" && scope.parent ? [scope, ...this.ownScopes(scope.parent)] : [scope];
@@ -3111,13 +3154,20 @@ function reenters(res, caller, callee) {
     return false;
   return canReach(res, callee, caller) || res.inInterrupt.has(caller) && res.outsideInterrupt.has(callee);
 }
+function isPointer(sym) {
+  return (sym.kind === "var" || sym.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+}
+function calledBy(res, caller) {
+  const direct = res.calls.get(caller)?.keys() ?? [];
+  return res.addressCalls.has(caller) ? [...direct, ...res.byAddress] : direct;
+}
 function canReach(res, from, to, seen = new Set) {
   if (from === to)
     return true;
   if (seen.has(from))
     return false;
   seen.add(from);
-  for (const next of res.calls.get(from)?.keys() ?? []) {
+  for (const next of calledBy(res, from)) {
     if (canReach(res, next, to, seen))
       return true;
   }
@@ -3223,6 +3273,7 @@ var CYCLES = {
   rc: 8,
   rnc: 8,
   pchl: 5,
+  sphl: 5,
   in: 10,
   out: 10
 };
@@ -3611,6 +3662,8 @@ function dropLoads(code, isVolatile) {
 
 // src/runtime.ts
 var RUNTIME = {
+  rt_call: `rt_call:
+    pchl`,
   rt_move: `rt_move:
     mov  a, b
     ora  c
@@ -3865,17 +3918,22 @@ class Usage {
       }
     }
     const kinds = new Set([...ownNodes(parts)].map((n) => n.kind));
-    const lost = [...called].some((c) => this.unwinds(c));
+    const { callsAddress, labelTaken, publicLabels } = this.res;
+    const unknown = [...ownNodes(parts)].some((n) => callsAddress.has(n));
+    const lost = [...called].some((c) => this.unwinds(c)) || unknown && (labelTaken || publicLabels);
     const setsStack = [...ownNodes(parts)].some((n) => n.kind === "assign" && n.targets.some((t) => this.res.predeclared.get(t) === "STACKPTR"));
     const exits = kinds.has("goto") || kinds.has("return") || setsStack;
     return { noRegister: lost || kinds.has("label"), exits, touched, written, outside };
   }
   unwinds(from) {
-    const { unwinds, publicLabels, labelTaken, leaves } = this.res;
-    return [...unwinds.values()].some((p) => canReach(this.res, from, p) || this.callsBack(from, p)) || publicLabels && [...this.byProc.keys()].some((p) => p.linkage === "external" && canReach(this.res, from, p)) || labelTaken && [...this.byProc.keys()].some((p) => (isElsewhere(p) || leaves.has(p)) && canReach(this.res, from, p));
+    const { unwinds, publicLabels, labelTaken } = this.res;
+    return [...unwinds.values()].some(({ from: p }) => canReach(this.res, from, p) || this.callsBack(from, p)) || publicLabels && [...this.byProc.keys()].some((p) => (p.linkage === "external" || this.res.addressCalls.has(p)) && canReach(this.res, from, p)) || labelTaken && [...this.byProc.keys()].some((p) => this.goesOutside(p) && canReach(this.res, from, p));
+  }
+  goesOutside(p) {
+    return isElsewhere(p) || this.res.leaves.has(p) || this.res.addressCalls.has(p);
   }
   callsBack(from, to) {
-    const external = [...this.byProc.keys()].some((p) => (isElsewhere(p) || this.res.leaves.has(p)) && canReach(this.res, from, p));
+    const external = [...this.byProc.keys()].some((p) => this.goesOutside(p) && canReach(this.res, from, p));
     return external && [...this.res.addressTaken, ...this.res.procs.filter((p) => p.linkage === "public")].some((p) => canReach(this.res, p, to));
   }
   direct(items) {
@@ -3888,6 +3946,9 @@ class Usage {
     };
     for (const node of ownNodes(items)) {
       touch(this.res.symOf.get(node));
+      if (this.res.callsAddress.has(node))
+        for (const p of this.res.byAddress)
+          called.add(p);
       const s = node;
       if (s.kind === "iter") {
         const counter = this.declOf(this.res.symOf.get(s));
@@ -3987,8 +4048,13 @@ class Codegen {
       this.ins("di");
     this.ins("hlt");
     for (const proc of this.procs) {
-      if (isElsewhere(proc))
+      if (isElsewhere(proc)) {
+        if (this.hasEntry(proc)) {
+          this.blank();
+          this.emitEntry(proc);
+        }
         continue;
+      }
       this.blank();
       this.emitProc(proc);
     }
@@ -4055,7 +4121,7 @@ class Codegen {
   }
   planStack() {
     const used = new Set(this.procs);
-    if (![...this.res.unwinds.values()].some((p) => used.has(p)))
+    if (![...this.res.unwinds.values()].some(({ from, to }) => to === null && used.has(from)))
       return;
     const moved = [...ownNodes(this.program.items)].some((n) => n.kind === "assign" && n.targets.some((t) => this.isStackPtr(t)));
     if (this.opts.stack !== undefined && !moved)
@@ -4071,10 +4137,17 @@ class Codegen {
     this.ins("lxi", "h", "0");
     this.ins("dad", "sp");
   }
+  ownStackSlot() {
+    if (!this.currentProc)
+      return this.stackSlot ? STACK_SLOT : null;
+    const slot = this.res.stackOf.get(this.currentProc);
+    return slot ? this.labels.ofDecl(slot) : null;
+  }
   writeStackPtr() {
     this.ins("sphl");
-    if (this.stackSlot && !this.currentProc)
-      this.ins("shld", STACK_SLOT);
+    const slot = this.ownStackSlot();
+    if (slot)
+      this.ins("shld", slot);
   }
   allDecls() {
     return [...this.res.declsOf.values()].flat();
@@ -4110,6 +4183,7 @@ class Codegen {
     this.blank();
   }
   emitProc(proc) {
+    this.emitEntry(proc);
     this.currentProc = proc;
     this.label(this.labels.ofProc(proc));
     if (proc.interrupt !== undefined) {
@@ -4117,16 +4191,47 @@ class Codegen {
       this.currentProc = null;
       return;
     }
-    this.emitBody(proc.body);
+    this.emitProcBody(proc);
     if (!this.lastLineIsRet())
       this.ins("ret");
     this.currentProc = null;
+  }
+  hasEntry(proc) {
+    return this.res.passesByRegister && this.res.addressTaken.has(proc) && !proc.regs && (proc.params.length === 1 || proc.params.length === 2);
+  }
+  entryOf(proc) {
+    const label = this.labels.ofProc(proc);
+    return this.hasEntry(proc) ? `rt_in_${label}` : label;
+  }
+  emitEntry(proc) {
+    if (!this.hasEntry(proc))
+      return;
+    this.label(this.entryOf(proc));
+    const scope = this.res.scopeOf.get(proc);
+    proc.params.forEach((name, i) => {
+      const sym = scope.lookupLocal(name), slot = this.labels.ofSym(sym);
+      const last = i === 1;
+      if (sym.decl.type.kind === "byte") {
+        this.ins("mov", "a", last ? "e" : "c");
+        this.ins("sta", slot);
+      } else {
+        if (last)
+          this.ins("xchg");
+        else {
+          this.ins("mov", "h", "b");
+          this.ins("mov", "l", "c");
+        }
+        this.ins("shld", slot);
+      }
+    });
+    if (isElsewhere(proc))
+      this.ins("jmp", this.labels.ofProc(proc));
   }
   emitInterruptBody(proc) {
     const { out } = this;
     const end = this.interruptEnd = this.fresh("intend");
     this.out = [];
-    this.emitBody(proc.body);
+    this.emitProcBody(proc);
     const body = this.out;
     this.out = out;
     this.interruptEnd = null;
@@ -4310,6 +4415,8 @@ class Codegen {
       case "call":
         if (this.res.predeclared.has(s))
           this.emitPredeclared(s);
+        else if (this.res.callsAddress.has(s))
+          this.emitAddressCall(s);
         else
           this.emitCall(this.res.symOf.get(s), s.args, s.pos);
         return;
@@ -4348,8 +4455,12 @@ class Codegen {
           }
           return;
         }
-        if (this.res.unwinds.has(s)) {
-          if (this.stackSlot) {
+        const unwind = this.res.unwinds.get(s);
+        if (unwind) {
+          if (unwind.to) {
+            this.ins("lhld", this.labels.ofDecl(this.res.stackOf.get(unwind.to)));
+            this.ins("sphl");
+          } else if (this.stackSlot) {
             this.ins("lhld", STACK_SLOT);
             this.ins("sphl");
           } else
@@ -4370,6 +4481,14 @@ class Codegen {
       this.ins(byte ? "lda" : "lhld", this.labels.ofSym(sym));
       this.moveToReg(byte ? "byte" : "word", i === 0 ? byte ? "C" : "BC" : byte ? "E" : "DE", proc.pos);
     }
+  }
+  emitProcBody(proc) {
+    const slot = this.ownStackSlot();
+    if (slot) {
+      this.readStackPtr();
+      this.ins("shld", slot);
+    }
+    this.emitBody(proc.body);
   }
   emitBody(items) {
     for (const it of items) {
@@ -4462,7 +4581,7 @@ class Codegen {
       return;
     }
     if (this.isStackPtr(t)) {
-      const text = this.stackSlot && !this.currentProc ? null : this.constText(value, "word");
+      const text = this.ownStackSlot() ? null : this.constText(value, "word");
       if (text !== null) {
         this.ins("lxi", "sp", text);
         return;
@@ -4903,6 +5022,32 @@ class Codegen {
     if (this.reg)
       this.ins("pop", "b");
   }
+  emitAddressCall(s) {
+    const target = { kind: "ref", name: s.name, pos: s.pos };
+    this.res.symOf.set(target, this.res.symOf.get(s));
+    const frames = [...this.res.byAddress].filter((p) => reenters(this.res, this.currentProc, p)).map((p) => this.frameOf(p)).filter((f) => f !== null);
+    if (this.reg)
+      this.ins("push", "b");
+    for (const f of frames)
+      this.saveFrame(f);
+    const simple = this.place(target);
+    const late = simple !== null && !s.args.some((a) => this.hasCall(a));
+    if (!late) {
+      this.evalExpr(target, "word");
+      this.ins("push", "h");
+    }
+    this.emitRegArgs(s.args, s.args.map(() => "word"), ["BC", "DE"].slice(0, s.args.length), s.pos);
+    if (late)
+      this.ins("lhld", simple.label);
+    else
+      this.ins("pop", "h");
+    this.usedRuntime.add("rt_call");
+    this.ins("call", "rt_call");
+    for (const f of frames.reverse())
+      this.restoreFrame(f, undefined);
+    if (this.reg)
+      this.ins("pop", "b");
+  }
   frameOf(proc) {
     const own = this.res.declsOf.get(proc).filter(isFrameVar);
     if (own.length === 0)
@@ -5235,7 +5380,7 @@ class Codegen {
         return null;
       label = offset(this.labels.ofDecl(at.decl), known);
     } else
-      label = this.labels.ofSym(sym);
+      label = sym.kind === "proc" ? this.entryOf(sym.proc) : this.labels.ofSym(sym);
     return want === "byte" ? `low(${label})` : label;
   }
   locate(e) {
@@ -6278,7 +6423,7 @@ function usedPairs(code) {
       return pairs;
     if (!KEEPS_PSW.has(l.op) || l.args.includes("a"))
       used.add("psw");
-    if (["lhld", "shld", "dad", "xchg", "pchl"].includes(l.op))
+    if (["lhld", "shld", "dad", "xchg", "pchl", "sphl"].includes(l.op))
       used.add("h");
     if (l.op === "xchg")
       used.add("d");
@@ -6337,7 +6482,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 11:29:02";
+var BUILD_TIME = "2026-12-28 19:09:53";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
