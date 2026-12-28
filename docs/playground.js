@@ -1040,12 +1040,6 @@ var KEYWORDS = [
   "MOD",
   "PLUS",
   "MINUS",
-  "EQ",
-  "LT",
-  "GT",
-  "LE",
-  "GE",
-  "NE",
   "HIGH",
   "LOW",
   "STRUCTURE",
@@ -1261,6 +1255,25 @@ function expand(tok, macros, seen) {
   return macros.get(tok.text).flatMap((t) => expand({ ...t, pos: tok.pos }, macros, next));
 }
 
+// src/ast.ts
+function* nodes(x, enterProcs = true) {
+  if (typeof x !== "object" || x === null)
+    return;
+  if (!enterProcs && x.kind === "proc")
+    return;
+  if (!Array.isArray(x) && typeof x.kind === "string")
+    yield x;
+  for (const [key, value] of Object.entries(x))
+    if (key !== "pos")
+      yield* nodes(value, enterProcs);
+}
+function ownNodes(x) {
+  return nodes(x, false);
+}
+function isFrameVar(d) {
+  return d.at === undefined && d.based === undefined && !d.data;
+}
+
 // src/parser.ts
 class ParseError extends Error {
   pos;
@@ -1277,6 +1290,7 @@ function parse2(tokens) {
 class Parser {
   toks;
   i = 0;
+  label;
   constructor(toks) {
     this.toks = toks;
   }
@@ -1313,7 +1327,7 @@ class Parser {
   }
   eatIdent() {
     const t = this.at();
-    if (t.kind !== "ident")
+    if (t.kind !== "ident" && !this.isKw("WORD"))
       throw new ParseError(`expected identifier, got '${t.text}'`, t.pos);
     this.i++;
     return t;
@@ -1341,7 +1355,7 @@ class Parser {
       } else
         this.collectItem(items);
     }
-    return { kind: "program", items, pos, ...origin !== undefined ? { origin } : {} };
+    return { kind: "program", items: moduleBody(items), pos, ...origin !== undefined ? { origin } : {} };
   }
   atEndMark() {
     const next = this.peek(1);
@@ -1497,38 +1511,55 @@ class Parser {
       this.eatPunct(")");
     } else
       names.push(this.declaredName());
-    const type = this.typeSpec(this.dimension());
-    if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL"))) {
+    if (this.isKw("LABEL")) {
+      this.eatKw("LABEL");
+      return;
+    }
+    const open = this.isPunct("(") && this.isPunct("*", 1) && this.isPunct(")", 2);
+    if (open)
+      this.i += 3;
+    const size = open ? OPEN_SIZE : this.dimension();
+    let type = this.isKw("DATA") ? { kind: "array", element: "byte", size: size ?? OPEN_SIZE } : this.typeSpec(size);
+    if (names.some((n) => n.based !== undefined) && (this.isKw("AT") || this.isKw("INITIAL") || this.isKw("DATA"))) {
       throw new ParseError(`BASED cannot combine with ${this.at().text}`, this.at().pos);
     }
     let initial;
     let at;
     if (this.isKw("AT")) {
-      this.eatKw("AT");
-      at = this.parseAtAddress();
-      if (names.length > 1) {
-        throw new ParseError(`AT not allowed with multi-name DECLARE; declare names separately`, kw.pos);
-      }
+      const { pos } = this.eatKw("AT");
+      at = this.isPunct("(") ? this.parenExpr() : { kind: "num", value: this.parseAtAddress(), pos };
     }
-    if (this.isKw("INITIAL")) {
+    const data = this.isKw("DATA");
+    if (data || this.isKw("INITIAL")) {
+      const word = this.at().text;
       if (at !== undefined)
-        throw new ParseError(`INITIAL cannot combine with AT`, kw.pos);
-      this.eatKw("INITIAL");
+        throw new ParseError(`${word} cannot combine with AT`, kw.pos);
+      this.i++;
       initial = this.constantList();
+      if (type.kind === "array" && type.size === OPEN_SIZE) {
+        const bytes = type.element === "byte";
+        type = { ...type, size: initial.reduce((n, e) => n + (bytes && e.kind === "str" ? e.value.length : 1), 0) };
+      }
       if (names.length > 1 && (type.kind === "array" || type.kind === "struct" || initial.some((e) => e.kind === "str" && e.value.length > 1))) {
-        throw new ParseError(`INITIAL with several names is only for scalars; declare names separately`, kw.pos);
+        throw new ParseError(`${word} with several names is only for scalars; declare names separately`, kw.pos);
       }
       const room = type.kind === "array" || type.kind === "struct" ? Infinity : names.length;
       if (initial.length > room)
-        throw new ParseError(`too many INITIAL values: ${initial.length} for ${room}`, kw.pos);
+        throw new ParseError(`too many ${word} values: ${initial.length} for ${room}`, kw.pos);
+    }
+    if (type.kind === "array" && type.size === OPEN_SIZE || type.kind === "struct" && type.count === OPEN_SIZE) {
+      throw new ParseError(`(*) needs INITIAL or DATA values to count, and a type that is not a STRUCTURE`, kw.pos);
     }
     for (const [i, n] of names.entries()) {
       const base = { kind: "decl", name: n.name, type, pos: n.pos };
       const values = names.length > 1 ? initial?.slice(i, i + 1) : initial;
       if (values && values.length > 0)
         base.initial = values;
-      if (at !== undefined)
-        base.at = at;
+      if (data)
+        base.data = true;
+      if (at !== undefined) {
+        base.at = i === 0 ? at : { kind: "bin", op: "+", lhs: at, rhs: { kind: "num", value: i * bytesOf(type), pos: n.pos }, pos: n.pos };
+      }
       if (n.based !== undefined)
         base.based = n.based;
       out.push(base);
@@ -1660,15 +1691,18 @@ class Parser {
   }
   statement() {
     const t = this.at();
+    const label = this.label;
+    this.label = undefined;
     if (t.kind === "ident" && this.isPunct(":", 1) && !this.isKw("PROCEDURE", 2)) {
       this.i++;
       this.eatPunct(":");
+      this.label = t.text;
       return { kind: "label", name: t.text, pos: t.pos };
     }
     if (this.isKw("IF"))
       return this.ifStmt();
     if (this.isKw("DO"))
-      return this.doStmt();
+      return this.doStmt(label);
     if (this.isKw("CALL"))
       return this.callStmt();
     if (this.isKw("RETURN"))
@@ -1700,13 +1734,13 @@ class Parser {
     }
     return { kind: "if", cond, then, ...elseS ? { else: elseS } : {}, pos: kw.pos };
   }
-  doStmt() {
+  doStmt(label) {
     const kw = this.eatKw("DO");
     if (this.isKw("WHILE")) {
       this.eatKw("WHILE");
       const cond = this.expression();
       this.eatPunct(";");
-      const body = this.doBody(kw.pos);
+      const body = this.doBody(kw.pos, label);
       return { kind: "while", cond, body, pos: kw.pos };
     }
     if (this.isKw("CASE")) {
@@ -1719,8 +1753,7 @@ class Parser {
           throw new ParseError(`unterminated DO CASE`, kw.pos);
         cases.push(this.statement());
       }
-      this.eatKw("END");
-      this.eatPunct(";");
+      this.endDo(label);
       return { kind: "case", selector, cases, pos: kw.pos };
     }
     if (this.peek().kind === "ident" && this.isPunct("=", 1)) {
@@ -1735,25 +1768,34 @@ class Parser {
         step = this.expression();
       }
       this.eatPunct(";");
-      const body = this.doBody(kw.pos);
+      const body = this.doBody(kw.pos, label);
       const s = { kind: "iter", var: varTok.text, from, to, body, pos: kw.pos };
       if (step)
         s.step = step;
       return s;
     }
     this.eatPunct(";");
-    const body = this.doBody(kw.pos);
+    const body = this.doBody(kw.pos, label);
     return { kind: "do", body, pos: kw.pos };
   }
-  doBody(startPos) {
+  endDo(label) {
+    this.eatKw("END");
+    const t = this.at();
+    if (t.kind === "ident") {
+      this.i++;
+      if (t.text !== label)
+        throw new ParseError(`END ${t.text} does not match ${label ? `${label}: DO` : "a DO without a label"}`, t.pos);
+    }
+    this.eatPunct(";");
+  }
+  doBody(startPos, label) {
     const body = [];
     while (!this.isKw("END")) {
       if (this.eof())
         throw new ParseError(`unterminated DO`, startPos);
       this.collectItem(body);
     }
-    this.eatKw("END");
-    this.eatPunct(";");
+    this.endDo(label);
     return body;
   }
   callStmt() {
@@ -1987,7 +2029,7 @@ class Parser {
       this.eatPunct(")");
       return e;
     }
-    if (t.kind === "ident") {
+    if (t.kind === "ident" || this.isKw("WORD")) {
       this.i++;
       if (this.isPunct("(")) {
         this.eatPunct("(");
@@ -2014,16 +2056,22 @@ class Parser {
     throw new ParseError(`unexpected '${t.text}'`, t.pos);
   }
 }
-
-// src/ast.ts
-function* nodes(x) {
-  if (typeof x !== "object" || x === null)
-    return;
-  if (!Array.isArray(x) && typeof x.kind === "string")
-    yield x;
-  for (const [key, value] of Object.entries(x))
-    if (key !== "pos")
-      yield* nodes(value);
+var OPEN_SIZE = -1;
+function bytesOf(t) {
+  if (t.kind === "struct")
+    return t.stride * (t.count ?? 1);
+  if (t.kind === "array")
+    return t.size * (t.element === "byte" ? 1 : 2);
+  return t.kind === "byte" ? 1 : 2;
+}
+function moduleBody(items) {
+  const [name, block] = items;
+  if (items.length !== 2 || name?.kind !== "label" || block?.kind !== "do")
+    return items;
+  for (const n of nodes(block))
+    if (n.kind === "goto" && n.label === name.name)
+      return items;
+  return block.body;
 }
 
 // src/sema.ts
@@ -2065,8 +2113,19 @@ class SemaError extends Error {
   }
 }
 function analyze(program) {
+  const memory = {
+    kind: "decl",
+    name: "MEMORY",
+    type: { kind: "array", element: "byte", size: 0 },
+    pos: { line: 1, col: 1, offset: 0 }
+  };
+  const outermost = new Scope(null, "global");
+  outermost.define("MEMORY", { kind: "var", decl: memory, storage: "global" });
   const res = {
-    global: new Scope(null, "global"),
+    global: new Scope(outermost, "global"),
+    procs: [],
+    declsOf: new Map([[null, []]]),
+    memory,
     scopeOf: new Map,
     symOf: new Map,
     typeOf: new Map,
@@ -2094,14 +2153,15 @@ class Analyzer {
     this.res = res;
   }
   program(p) {
-    this.hoistDecls(p.items, this.res.global, "global");
     for (const item of p.items)
-      this.walkItem(item, this.res.global);
-    this.checkRecursion(p);
+      this.hoistLabels(item, this.res.global);
+    this.hoist(p.items, this.res.global, null);
+    this.walkItems(p.items, this.res.global, null);
+    this.checkRecursion();
     this.checkInterrupts(p);
   }
   checkInterrupts(p) {
-    const procs = p.items.filter((it) => it.kind === "proc");
+    const { procs } = this.res;
     const reach = (into, roots) => {
       for (const root of roots)
         for (const q of procs)
@@ -2129,7 +2189,7 @@ class Analyzer {
       if (enabling) {
         throw new SemaError(`${enabling.op.toUpperCase()} in '${proc.name}' would let an interrupt interrupt itself; ` + `interrupts are enabled again when the INTERRUPT procedure returns`, enabling.pos);
       }
-      const own = !proc.regs && proc.body.some((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+      const own = !proc.regs && this.res.declsOf.get(proc).some(isFrameVar);
       if (own && !proc.reentrant && outsideInterrupt.has(proc)) {
         throw new SemaError(`procedure '${proc.name}' runs both inside and outside an interrupt, which could overwrite ` + `its parameters and variables in mid-call; declare it REENTRANT`, proc.pos);
       }
@@ -2145,7 +2205,7 @@ class Analyzer {
     if (!edges.has(callee))
       edges.set(callee, pos);
   }
-  checkRecursion(p) {
+  checkRecursion() {
     for (const [caller, edges] of this.res.calls) {
       if (!caller)
         continue;
@@ -2156,42 +2216,45 @@ class Analyzer {
         throw new SemaError(`procedure '${callee.name}' calls itself${how}; declare it REENTRANT`, pos);
       }
     }
-    for (const proc of p.items)
-      if (proc.kind === "proc" && proc.reentrant)
-        this.checkReentrant(proc);
+    this.checkReentrant();
   }
-  checkReentrant(proc) {
-    const own = new Set(proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined));
-    for (const d of own) {
-      if (d.initial)
-        throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+  checkReentrant() {
+    const ownerOf = new Map;
+    for (const proc of this.res.procs) {
+      if (!proc.reentrant)
+        continue;
+      for (const d of this.res.declsOf.get(proc)) {
+        if (d.initial && !d.data)
+          throw new SemaError(`'${d.name}' cannot have INITIAL in REENTRANT procedure '${proc.name}'`, d.pos);
+        if (isFrameVar(d))
+          ownerOf.set(d, proc);
+      }
     }
-    const scope = this.res.scopeOf.get(proc);
-    for (const node of nodes(proc.body)) {
+    for (const node of this.res.procs.flatMap((p) => [...ownNodes(p.body)])) {
       if (node.kind !== "call")
         continue;
-      const call = node;
-      const callee = scope.lookup(call.name);
-      if (callee?.kind !== "proc" || !canReach(this.res, callee.proc, proc))
+      const callee = this.res.symOf.get(node);
+      if (callee?.kind !== "proc")
         continue;
-      for (const arg of nodes(call.args)) {
+      for (const arg of ownNodes(node.args)) {
         if (arg.kind !== "addrOf")
           continue;
         const sym = this.res.symOf.get(arg);
-        if ((sym?.kind === "var" || sym?.kind === "param") && own.has(sym.decl)) {
-          throw new SemaError(`cannot pass the address of '${sym.decl.name}' to a call that runs '${proc.name}' again; use a global variable`, arg.pos);
+        const owner = sym?.kind === "var" || sym?.kind === "param" ? ownerOf.get(sym.decl) : undefined;
+        if (owner && canReach(this.res, callee.proc, owner)) {
+          throw new SemaError(`cannot pass the address of '${arg.name}' to a call that runs '${owner.name}' again; use a global variable`, arg.pos);
         }
       }
     }
   }
-  hoistDecls(items, scope, storage) {
+  hoist(items, scope, owner) {
     for (const item of items) {
-      if (item.kind === "decl") {
-        this.defineVar(item, scope, item.at !== undefined ? "absolute" : storage);
-      } else if (item.kind === "proc")
+      if (item.kind === "proc")
         this.defineProc(item, scope);
-      else
-        this.hoistLabels(item, scope);
+      if (item.kind !== "decl")
+        continue;
+      this.defineVar(item, scope, item.at !== undefined ? "absolute" : owner ? "local" : "global", owner ?? undefined);
+      this.res.declsOf.get(owner).push(item);
     }
   }
   defineVar(d, scope, storage, proc) {
@@ -2212,8 +2275,6 @@ class Analyzer {
       case "label":
         this.defineLabel(s.name, s.pos, scope);
         return;
-      case "decl":
-        throw new SemaError(`DECLARE of '${s.name}' inside DO is not supported yet; move it to the enclosing procedure`, s.pos);
       case "if":
         this.hoistLabels(s.then, scope);
         if (s.else)
@@ -2234,6 +2295,9 @@ class Analyzer {
   defineProc(proc, parent) {
     const procScope = new Scope(parent, "proc");
     this.res.scopeOf.set(proc, procScope);
+    this.res.procs.push(proc);
+    const own = [];
+    this.res.declsOf.set(proc, own);
     const paramKinds = new Array(proc.params.length).fill(undefined);
     for (const item of proc.body) {
       if (item.kind !== "decl")
@@ -2254,8 +2318,11 @@ class Analyzer {
     for (const item of proc.body) {
       if (item.kind !== "decl")
         continue;
+      own.push(item);
       const idx = proc.params.indexOf(item.name);
       if (idx >= 0) {
+        if (item.at !== undefined || item.initial)
+          throw new SemaError(`parameter '${item.name}' cannot have AT, INITIAL or DATA`, item.pos);
         const prev = procScope.define(item.name, {
           kind: "param",
           decl: item,
@@ -2265,15 +2332,13 @@ class Analyzer {
         if (prev)
           throw new SemaError(`duplicate parameter '${item.name}'`, item.pos);
       } else {
-        this.defineVar(item, procScope, "local", proc);
+        this.defineVar(item, procScope, item.at !== undefined ? "absolute" : "local", proc);
       }
     }
     for (const item of proc.body) {
-      if (item.kind === "proc") {
-        throw new SemaError(`nested procedures not supported in v0`, item.pos);
-      }
-      if (item.kind !== "decl")
-        this.hoistLabels(item, procScope);
+      this.hoistLabels(item, procScope);
+      if (item.kind === "proc")
+        this.defineProc(item, procScope);
     }
     const sig = proc.returnType ? { params: paramKinds, return: proc.returnType } : { params: paramKinds };
     this.res.sigOf.set(proc, sig);
@@ -2314,35 +2379,29 @@ class Analyzer {
     }
     this.res.baseOf.set(d, base);
   }
-  walkItem(item, scope) {
-    if (item.kind === "decl") {
-      this.resolveBase(item, scope);
-      if (item.initial) {
-        for (const e of item.initial)
+  walkItems(items, scope, owner) {
+    for (const item of items) {
+      if (item.kind === "decl") {
+        this.resolveBase(item, scope);
+        if (item.at)
+          this.typeExpr(item.at, scope);
+        for (const e of item.initial ?? [])
           this.typeExpr(e, scope);
-      }
-      return;
+      } else if (item.kind === "proc") {
+        const { caller } = this;
+        this.caller = item;
+        this.walkItems(item.body, this.res.scopeOf.get(item), item);
+        this.caller = caller;
+      } else
+        this.walkStmt(item, scope, owner);
     }
-    if (item.kind === "proc") {
-      const inner = this.res.scopeOf.get(item);
-      if (!inner)
-        throw new Error("internal: proc scope missing");
-      this.caller = item;
-      for (const bodyItem of item.body) {
-        if (bodyItem.kind === "decl") {
-          this.resolveBase(bodyItem, inner);
-          if (bodyItem.initial) {
-            for (const e of bodyItem.initial)
-              this.typeExpr(e, inner);
-          }
-          continue;
-        }
-        this.walkStmt(bodyItem, inner, item);
-      }
-      this.caller = null;
-      return;
+  }
+  walkBlock(items, scope, owner) {
+    if (items.some((it) => it.kind === "decl" || it.kind === "proc")) {
+      scope = new Scope(scope, "block");
+      this.hoist(items, scope, owner);
     }
-    this.walkStmt(item, scope, null);
+    this.walkItems(items, scope, owner);
   }
   walkStmt(s, scope, enclosingProc) {
     switch (s.kind) {
@@ -2366,13 +2425,7 @@ class Analyzer {
       case "while":
         if (s.kind === "while")
           this.typeExpr(s.cond, scope);
-        for (const it of s.body) {
-          if (it.kind === "decl")
-            continue;
-          if (it.kind === "proc")
-            throw new SemaError("nested procedures not supported in v0", it.pos);
-          this.walkStmt(it, scope, enclosingProc);
-        }
+        this.walkBlock(s.body, scope, enclosingProc);
         return;
       case "iter": {
         const sym = scope.lookup(s.var);
@@ -2390,13 +2443,8 @@ class Analyzer {
         this.typeExpr(s.to, scope);
         if (s.step)
           this.typeExpr(s.step, scope);
-        for (const it of s.body) {
-          if (it.kind === "decl")
-            continue;
-          if (it.kind === "proc")
-            throw new SemaError("nested procedures not supported in v0", it.pos);
-          this.walkStmt(it, scope, enclosingProc);
-        }
+        this.res.symOf.set(s, sym);
+        this.walkBlock(s.body, scope, enclosingProc);
         return;
       }
       case "case":
@@ -2421,6 +2469,7 @@ class Analyzer {
         if (sym.sig.params.length !== s.args.length) {
           throw new SemaError(`procedure '${s.name}' expects ${sym.sig.params.length} args, got ${s.args.length}`, s.pos);
         }
+        this.res.symOf.set(s, sym);
         this.recordCall(sym.proc, s.pos);
         for (const a of s.args)
           this.typeExpr(a, scope);
@@ -2442,7 +2491,11 @@ class Analyzer {
         }
         return;
       case "goto": {
-        if (s.address !== undefined) {
+        const sym = s.address === undefined ? scope.lookup(s.label) : undefined;
+        const pointer = (sym?.kind === "var" || sym?.kind === "param") && ["word", "address"].includes(sym.decl.type.kind);
+        if (s.address !== undefined || pointer) {
+          if (sym)
+            this.res.symOf.set(s, sym);
           if (enclosingProc?.interrupt !== undefined) {
             throw new SemaError(`an INTERRUPT procedure cannot jump to an address; it would never return`, s.pos);
           }
@@ -2453,13 +2506,19 @@ class Analyzer {
             this.res.leaves.add(enclosingProc);
           return;
         }
-        const sym = scope.lookup(s.label);
         if (!sym || sym.kind !== "label") {
           throw new SemaError(`undefined label '${s.label}'`, s.pos);
         }
+        if (![...this.ownScopes(scope), this.res.global].some((x) => x.lookupLocal(s.label) === sym)) {
+          throw new SemaError(`GO TO '${s.label}' would leave '${enclosingProc?.name}' for the procedure around it`, s.pos);
+        }
+        this.res.symOf.set(s, sym);
         return;
       }
     }
+  }
+  ownScopes(scope) {
+    return scope.kind === "block" && scope.parent ? [scope, ...this.ownScopes(scope.parent)] : [scope];
   }
   checkAssign(s, scope) {
     for (const t of s.targets)
@@ -2531,10 +2590,15 @@ class Analyzer {
     }
   }
   predeclaredFunction(e, scope) {
-    if (!["DEC", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name))
+    if (!["DEC", "DOUBLE", "INPUT", "LENGTH", "LAST", "SIZE"].includes(e.name))
       return null;
     this.checkArgCount(e, 1);
     const arg = e.args[0];
+    if (e.name === "DOUBLE") {
+      this.typeExpr(arg, scope);
+      this.res.predeclared.set(e, "DOUBLE");
+      return { kind: "address" };
+    }
     if (e.name === "DEC" || e.name === "INPUT") {
       this.typeExpr(arg, scope);
       this.res.predeclared.set(e, e.name);
@@ -2556,6 +2620,8 @@ class Analyzer {
       throw new SemaError(`undefined identifier '${e.name}'`, e.pos);
     if (sym.kind !== "var" && sym.kind !== "param")
       throw new SemaError(`'${e.name}' is not a variable`, e.pos);
+    if (sym.decl === this.res.memory)
+      throw new SemaError(`the size of MEMORY is not known`, e.pos);
     const whole = extentOf(sym.decl.type);
     if (e.kind === "ref")
       return whole;
@@ -2884,25 +2950,23 @@ var GENERATED = /^(l\d+_|rt_)/;
 class Labels {
   byNode = new Map;
   taken = new Set;
-  constructor(program, res) {
-    const procs = program.items.filter((it) => it.kind === "proc");
+  constructor(res) {
+    const { procs } = res;
     const addLocals = (proc) => {
-      for (const it of proc.body) {
-        if (it.kind === "decl")
-          this.add(it, `${proc.name}_${it.name}`);
-      }
+      for (const d of res.declsOf.get(proc))
+        this.add(d, `${proc.name}_${d.name}`);
     };
     for (const proc of procs)
       this.add(proc, proc.name);
     for (const proc of procs)
       if (proc.at !== undefined)
         addLocals(proc);
-    for (const it of program.items)
-      if (it.kind === "decl")
-        this.add(it, it.name);
+    for (const d of res.declsOf.get(null))
+      this.add(d, d.name);
     for (const proc of procs)
       if (proc.at === undefined)
         addLocals(proc);
+    this.add(res.memory, res.memory.name);
     for (const sym of res.global.symbols()) {
       if (sym.kind === "label")
         this.add(sym, sym.name);
@@ -2913,6 +2977,9 @@ class Labels {
           this.add(sym, `${proc.name}_${sym.name}`);
       }
     }
+  }
+  alias(decl, place) {
+    this.byNode.set(decl, place);
   }
   ofDecl(decl) {
     return this.get(decl);
@@ -3356,14 +3423,12 @@ class Usage {
       if (decl)
         this.addressed.add(decl);
     }
-    this.findPinned(program.items, res.global);
-    for (const [proc, scope] of res.scopeOf)
-      this.findPinned(proc.body, scope);
-    this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
-    for (const [proc, scope] of res.scopeOf)
-      this.findCounters(proc.body, scope);
-    for (const [proc, scope] of res.scopeOf)
-      this.byProc.set(proc, this.direct(proc.body, scope).touched);
+    this.findPinned(program);
+    this.findCounters(program.items, null);
+    for (const proc of res.procs) {
+      this.findCounters(proc.body, proc);
+      this.byProc.set(proc, this.direct(proc.body).touched);
+    }
     this.findShared(program);
     for (const proc of res.leaves) {
       for (const it of proc.body)
@@ -3373,16 +3438,16 @@ class Usage {
     for (const [proc, decls] of this.byProc) {
       if (proc.reentrant) {
         for (const d of decls)
-          if (!proc.body.includes(d))
+          if (!res.declsOf.get(proc).includes(d))
             this.outlives.add(d);
       }
     }
   }
-  findPinned(items, scope) {
-    for (const node of nodes(items)) {
+  findPinned(program) {
+    for (const node of nodes(program)) {
       if (node.kind !== "call")
         continue;
-      const call = node, callee = scope.lookup(call.name);
+      const call = node, callee = this.res.symOf.get(call);
       if (callee?.kind === "proc" && !callee.proc.regs && !callee.proc.reentrant)
         continue;
       for (const e of nodes(call.args)) {
@@ -3402,7 +3467,7 @@ class Usage {
     for (const p of this.byProc.keys())
       if ([...inside].some((q) => this.callsBack(q, p)))
         inside.add(p);
-    const main = this.direct(program.items.filter((it) => it.kind !== "proc"), this.res.global).touched;
+    const main = this.direct(program.items).touched;
     const outside = new Set([...main, ...used(this.res.outsideInterrupt)]);
     for (const d of used(inside))
       if (outside.has(d))
@@ -3414,21 +3479,25 @@ class Usage {
   isCounterOnly(d) {
     return this.isPrivate(d) && !this.outlives.has(d);
   }
-  findCounters(items, scope) {
+  findCounters(items, owner) {
+    const elsewhere = (d) => this.usedIn.has(d) && this.usedIn.get(d) !== owner;
     const visit = (x, counters) => {
       if (typeof x !== "object" || x === null)
         return;
-      for (const d of this.declsOf(this.res.symOf.get(x))) {
-        if (!counters.has(d) || (this.usedIn.get(d) ?? scope) !== scope)
-          this.outlives.add(d);
-        this.usedIn.set(d, scope);
-      }
       const s = x;
-      const counter = s.kind === "iter" ? this.declOf(scope.lookup(s.var)) : undefined;
+      if (s.kind === "proc")
+        return;
+      if (s.kind !== "iter")
+        for (const d of this.declsOf(this.res.symOf.get(x))) {
+          if (!counters.has(d) || elsewhere(d))
+            this.outlives.add(d);
+          this.usedIn.set(d, owner);
+        }
+      const counter = s.kind === "iter" ? this.declOf(this.res.symOf.get(s)) : undefined;
       if (s.kind === "iter" && counter) {
-        if ((this.usedIn.get(counter) ?? scope) !== scope)
+        if (elsewhere(counter))
           this.outlives.add(counter);
-        this.usedIn.set(counter, scope);
+        this.usedIn.set(counter, owner);
         visit(s.from, counters);
         const inside = new Set(counters).add(counter);
         for (const part of [s.to, s.step, s.body])
@@ -3441,8 +3510,8 @@ class Usage {
     };
     visit(items, new Set);
   }
-  loop(parts, scope) {
-    const { touched, written, called } = this.direct(parts, scope);
+  loop(parts) {
+    const { touched, written, called } = this.direct(parts);
     const outside = new Set;
     for (const [proc, decls] of this.byProc) {
       if ([...called].some((c) => canReach(this.res, c, proc) || this.callsBack(c, proc))) {
@@ -3450,14 +3519,14 @@ class Usage {
           outside.add(d);
       }
     }
-    const kinds = new Set([...nodes(parts)].map((n) => n.kind));
+    const kinds = new Set([...ownNodes(parts)].map((n) => n.kind));
     return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
   }
   callsBack(from, to) {
     const external = [...this.byProc.keys()].some((p) => (p.at !== undefined || this.res.leaves.has(p)) && canReach(this.res, from, p));
     return external && [...this.res.addressTaken].some((p) => canReach(this.res, p, to));
   }
-  direct(items, scope) {
+  direct(items) {
     const touched = new Set, written = new Set, called = new Set;
     const touch = (sym) => {
       if (sym?.kind === "proc")
@@ -3465,14 +3534,11 @@ class Usage {
       for (const d of this.declsOf(sym))
         touched.add(d);
     };
-    for (const node of nodes(items)) {
+    for (const node of ownNodes(items)) {
       touch(this.res.symOf.get(node));
       const s = node;
-      if (s.kind === "call")
-        touch(scope.lookup(s.name));
-      else if (s.kind === "iter") {
-        touch(scope.lookup(s.var));
-        const counter = this.declOf(scope.lookup(s.var));
+      if (s.kind === "iter") {
+        const counter = this.declOf(this.res.symOf.get(s));
         if (counter)
           written.add(counter);
       } else if (s.kind === "assign" || node.kind === "embed") {
@@ -3516,7 +3582,8 @@ class Codegen {
   out = [];
   labelCounter = 0;
   procs = [];
-  topDecls = [];
+  absolute = new Map;
+  overlaid = new Set;
   currentProc = null;
   usedRuntime = new Set;
   labels;
@@ -3532,9 +3599,14 @@ class Codegen {
     this.program = program;
     this.res = res;
     this.opts = opts;
-    this.labels = new Labels(program, res);
+    this.labels = new Labels(res);
     this.usage = new Usage(program, res);
-    this.shared = new Set([...this.absoluteDecls(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
+    for (const d of this.allDecls())
+      this.placeAt(d);
+    this.shared = new Set([...this.absolute.keys(), ...this.usage.shared].map((d) => this.labels.ofDecl(d)));
+    if (this.interrupts().length > 0)
+      for (const base of this.overlaid)
+        this.shared.add(base);
   }
   run() {
     const origin = this.opts.origin ?? this.program.origin ?? 256;
@@ -3544,13 +3616,9 @@ class Codegen {
     this.label("start");
     if (this.opts.stack !== undefined)
       this.ins("lxi", "sp", hex16(this.opts.stack));
+    this.procs = this.res.procs.filter((p) => this.isUsed(p));
     for (const item of this.program.items) {
-      if (item.kind === "decl")
-        this.topDecls.push(item);
-      else if (item.kind === "proc") {
-        if (this.isUsed(item))
-          this.procs.push(item);
-      } else
+      if (item.kind !== "decl" && item.kind !== "proc")
         this.emitStmt(item);
     }
     if (this.interrupts().length > 0)
@@ -3581,7 +3649,7 @@ class Codegen {
     return peephole(lines, (label) => this.shared.has(label));
   }
   interrupts() {
-    return this.program.items.filter((it) => it.kind === "proc" && it.interrupt !== undefined).sort((a, b) => a.interrupt - b.interrupt);
+    return this.res.procs.filter((p) => p.interrupt !== undefined).sort((a, b) => a.interrupt - b.interrupt);
   }
   emitVectors(origin) {
     const vectors = this.opts.vectors === false ? [] : this.interrupts();
@@ -3609,18 +3677,40 @@ class Codegen {
     if (!this.program.items.some((it) => it.kind !== "decl" && it.kind !== "proc"))
       return true;
     const roots = [...this.res.calls.get(null)?.keys() ?? [], ...this.res.addressTaken, ...this.interrupts()];
-    return roots.some((r) => canReach(this.res, r, proc));
+    if (roots.some((r) => canReach(this.res, r, proc)))
+      return true;
+    for (const n of nodes(proc.body))
+      if (n.kind === "proc" && this.isUsed(n))
+        return true;
+    return false;
   }
-  absoluteDecls() {
-    return this.program.items.flatMap((it) => it.kind === "proc" ? it.body : [it]).filter((it) => it.kind === "decl" && it.at !== undefined);
+  allDecls() {
+    return [...this.res.declsOf.values()].flat();
+  }
+  placeAt(d, waiting = []) {
+    if (!d.at || this.absolute.has(d) || this.overlaid.has(this.labels.ofDecl(d).split(/[+-]/)[0]))
+      return;
+    if (waiting.includes(d))
+      throw new CodegenError(`the address of '${d.name}' depends on itself`, d.pos);
+    for (const e of nodes(d.at)) {
+      const sym = this.res.symOf.get(e);
+      if (sym?.kind === "var")
+        this.placeAt(sym.decl, [...waiting, d]);
+    }
+    const n = this.fold(d.at, "word"), text = this.constText(d.at, "word");
+    if (n !== null)
+      this.absolute.set(d, n);
+    else if (text !== null) {
+      this.labels.alias(d, text);
+      this.overlaid.add(text.split(/[+-]/)[0]);
+    } else
+      throw new CodegenError(`the address of '${d.name}' must be a constant`, d.pos);
   }
   emitAbsoluteEqus() {
-    const equs = this.absoluteDecls().map((d) => ({ label: this.labels.ofDecl(d), addr: d.at }));
-    for (const item of this.program.items) {
-      if (item.kind === "proc" && item.at !== undefined) {
-        equs.push({ label: this.labels.ofProc(item), addr: item.at });
-      }
-    }
+    const equs = [...this.absolute].map(([d, addr]) => ({ label: this.labels.ofDecl(d), addr }));
+    for (const proc of this.res.procs)
+      if (proc.at !== undefined)
+        equs.push({ label: this.labels.ofProc(proc), addr: proc.at });
     if (equs.length === 0)
       return;
     for (const e of equs)
@@ -3717,15 +3807,18 @@ class Codegen {
     for (const [e, label] of this.lists)
       if (e.kind === "list")
         this.emitList(label, e.values);
-    for (const d of this.topDecls)
-      emitDecl(d);
-    for (const proc of this.procs) {
-      if (proc.regs)
-        continue;
-      for (const item of proc.body) {
-        if (item.kind !== "decl")
-          continue;
-        emitDecl(item);
+    const groups = [this.res.declsOf.get(null), ...this.procs.filter((p) => !p.regs).map((p) => this.res.declsOf.get(p))];
+    for (const d of groups.flat())
+      if (d.data)
+        emitDecl(d);
+    for (const d of groups.flat())
+      if (!d.data)
+        emitDecl(d);
+    const { memory } = this.res;
+    for (const sym of this.res.symOf.values()) {
+      if (sym.kind === "var" && sym.decl === memory) {
+        this.label(this.labels.ofDecl(memory));
+        return;
       }
     }
   }
@@ -3776,27 +3869,26 @@ class Codegen {
   constByte(e, where) {
     if (e.kind === "str" && e.value.length > 0 && e.value.length <= 1)
       e = charsToNumber(e);
-    if (e.kind !== "num")
-      throw new CodegenError("INITIAL must be a numeric literal in v0", where);
-    if (e.value < 0 || e.value > 255)
-      throw new CodegenError(`byte literal out of range: ${e.value}`, e.pos);
-    return hex8(e.value);
+    this.checkLiteral(e, "byte");
+    return this.initialValue(e, "byte", where);
   }
   constWord(e, where) {
     if (e.kind === "str" && e.value.length > 0 && e.value.length <= 2)
       e = charsToNumber(e);
-    if (e.kind !== "num")
-      throw new CodegenError("INITIAL must be a numeric literal in v0", where);
-    if (e.value < 0 || e.value > 65535)
-      throw new CodegenError(`word literal out of range: ${e.value}`, e.pos);
-    return hex16(e.value);
+    return this.initialValue(e, "word", where);
+  }
+  initialValue(e, width, where) {
+    const text = this.constText(e, width);
+    if (text === null)
+      throw new CodegenError("INITIAL and DATA values must be constants", where);
+    return text;
   }
   emitStmt(s) {
     switch (s.kind) {
       case "null":
         return;
       case "label":
-        this.label(this.userLabel(s.name, s.pos));
+        this.label(this.labels.ofSym(this.labelHere(s.name)));
         return;
       case "assign":
         this.emitAssign(s);
@@ -3820,7 +3912,7 @@ class Codegen {
         if (this.res.predeclared.has(s))
           this.emitPredeclared(s);
         else
-          this.emitCall(s.name, s.args, s.pos);
+          this.emitCall(this.res.symOf.get(s), s.args, s.pos);
         return;
       case "return":
         this.spill();
@@ -3843,12 +3935,21 @@ class Codegen {
         return;
       case "goto":
         this.spill();
-        if (s.address !== undefined) {
-          this.passParams();
-          this.ins("jmp", hex16(s.address));
+        if (this.leaves(s)) {
+          if (s.address !== undefined) {
+            this.passParams();
+            this.ins("jmp", hex16(s.address));
+          } else {
+            const target = { kind: "ref", name: s.label, pos: s.pos };
+            this.res.symOf.set(target, this.res.symOf.get(s));
+            this.evalExpr(target, "word");
+            this.ins("push", "h");
+            this.passParams();
+            this.ins("ret");
+          }
           return;
         }
-        this.ins("jmp", this.userLabel(s.label, s.pos));
+        this.ins("jmp", this.userLabel(s));
         return;
     }
   }
@@ -4070,8 +4171,8 @@ class Codegen {
     this.ins("mov", "m", inBC ? "b" : "d");
   }
   emitIf(s) {
-    if (!s.else && s.then.kind === "goto" && s.then.address === undefined && !(this.reg?.dirty && this.reg.needed)) {
-      this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
+    if (!s.else && s.then.kind === "goto" && !this.leaves(s.then) && !(this.reg?.dirty && this.reg.needed)) {
+      this.condJump(s.cond, this.userLabel(s.then), true);
       return;
     }
     const elseLabel = s.else ? this.fresh("else") : "";
@@ -4089,7 +4190,7 @@ class Codegen {
     const always = this.fold(s.cond, "byte");
     if (always !== null && (always & 1) === 0)
       return;
-    const usage = this.usage.loop([s.cond, s.body], this.currentScope());
+    const usage = this.usage.loop([s.cond, s.body]);
     this.emitLoop({ stmt: s, usage, counter: null, emit: () => {
       const body = this.fresh("loop");
       const test = this.fresh("while");
@@ -4200,8 +4301,7 @@ class Codegen {
       this.ins("mvi", "b", "0");
   }
   emitIter(s) {
-    const scope = this.currentScope();
-    const sym = scope.lookup(s.var);
+    const sym = this.res.symOf.get(s);
     if (!sym || sym.kind !== "var" && sym.kind !== "param") {
       throw new CodegenError(`loop variable '${s.var}' not assignable`, s.pos);
     }
@@ -4218,7 +4318,7 @@ class Codegen {
     this.checkLiteral(s.to, width);
     if (s.step)
       this.checkLiteral(s.step, width);
-    const usage = this.usage.loop([s.to, s.step, s.body], scope);
+    const usage = this.usage.loop([s.to, s.step, s.body]);
     const steady = this.usage.isPrivate(decl) && !usage.written.has(decl) && !usage.outside.has(decl);
     const wraps = !(steady && to !== null && step !== null && to + step <= max);
     usage.touched.add(decl);
@@ -4358,11 +4458,9 @@ class Codegen {
       this.ins("dw", ...labels);
     this.label(end);
   }
-  emitCall(name, args, pos) {
-    const sym = this.res.global.lookup(name) ?? this.currentScope()?.lookup(name);
-    if (!sym || sym.kind !== "proc") {
-      throw new CodegenError(`not a procedure: '${name}'`, pos);
-    }
+  emitCall(sym, args, pos) {
+    if (sym?.kind !== "proc")
+      throw new CodegenError(`not a procedure`, pos);
     const proc = sym.proc;
     const widths = sym.sig.params.map((p) => p === "byte" ? "byte" : "word");
     const frame = reenters(this.res, this.currentProc, proc) ? this.frameOf(proc) : null;
@@ -4384,7 +4482,7 @@ class Codegen {
       this.ins("pop", "b");
   }
   frameOf(proc) {
-    const own = proc.body.filter((it) => it.kind === "decl" && it.at === undefined && it.based === undefined);
+    const own = this.res.declsOf.get(proc).filter(isFrameVar);
     if (own.length === 0)
       return null;
     return { label: this.labels.ofDecl(own[0]), size: own.reduce((n, d) => n + sizeOf(d.type), 0) };
@@ -4574,16 +4672,15 @@ class Codegen {
     } else if (reg !== "HL")
       throw new CodegenError(`internal: bad word reg '${reg}'`, pos);
   }
-  userLabel(name, pos) {
-    const sym = this.currentScope().lookup(name);
-    if (!sym || sym.kind !== "label")
-      throw new CodegenError(`undefined label '${name}'`, pos);
-    return this.labels.ofSym(sym);
+  leaves(s) {
+    return s.address !== undefined || this.res.symOf.get(s).kind !== "label";
   }
-  currentScope() {
-    if (!this.currentProc)
-      return this.res.global;
-    return this.res.scopeOf.get(this.currentProc) ?? this.res.global;
+  userLabel(s) {
+    return this.labels.ofSym(this.res.symOf.get(s));
+  }
+  labelHere(name) {
+    const scope = this.currentProc ? this.res.scopeOf.get(this.currentProc) : this.res.global;
+    return scope.lookupLocal(name);
   }
   procReturnType() {
     const rt = this.currentProc?.returnType;
@@ -4602,8 +4699,8 @@ class Codegen {
       case "num":
         return cut(e.value);
       case "call": {
-        const v = this.res.constOf.get(e);
-        return v === undefined ? null : cut(v);
+        const v = this.res.constOf.get(e) ?? (this.res.predeclared.get(e) === "DOUBLE" ? this.fold(e.args[0], this.widthOf(e.args[0])) : null);
+        return v === null ? null : cut(v);
       }
       case "un": {
         const v = this.fold(e.arg, this.widthOf(e.arg) === "word" ? "word" : want);
@@ -4689,6 +4786,19 @@ class Codegen {
       if (!label)
         this.lists.set(e, label = `L0_const${this.lists.size + 1}`);
       return want === "byte" ? `low(${label})` : label;
+    }
+    if (e.kind === "bin" && (e.op === "+" || e.op === "-")) {
+      const swap = e.op === "+" && this.fold(e.lhs, "word") !== null;
+      const [address, distance] = swap ? [e.rhs, e.lhs] : [e.lhs, e.rhs];
+      const n = this.fold(distance, "word"), label = n === null || address.kind === "num" ? null : this.constText(address, "word");
+      if (n === null || label === null)
+        return null;
+      const text = offset(label, e.op === "-" ? -n : n);
+      return want === "byte" ? `low(${text})` : text;
+    }
+    if (e.kind === "builtin" && (e.name === "LOW" || e.name === "HIGH") && e.args[0].kind !== "num") {
+      const label = this.constText(e.args[0], "word");
+      return label === null ? null : `${e.name.toLowerCase()}(${label})`;
     }
     if (e.kind !== "addrOf")
       return null;
@@ -4926,6 +5036,12 @@ class Codegen {
       case "ref":
       case "call": {
         const predeclared = this.res.predeclared.get(e);
+        if (e.kind === "call" && predeclared === "DOUBLE") {
+          const width = this.widthOf(e.args[0]);
+          this.evalExpr(e.args[0], width);
+          this.convert(width, want);
+          return;
+        }
         if (e.kind === "call" && predeclared) {
           if (predeclared === "DEC")
             this.emitDecimal(e.args[0]);
@@ -4937,7 +5053,7 @@ class Codegen {
         const sym = this.res.symOf.get(e);
         if (sym?.kind !== "proc")
           throw new CodegenError(`'${e.name}' has no value`, e.pos);
-        this.emitCall(e.name, e.kind === "call" ? e.args : [], e.pos);
+        this.emitCall(sym, e.kind === "call" ? e.args : [], e.pos);
         this.convert(sym.sig.return === "byte" ? "byte" : "word", want);
         return;
       }
@@ -4967,7 +5083,7 @@ class Codegen {
         return;
       }
       case "embed": {
-        const width = this.widthOf(e) === "word" ? "word" : want;
+        const width = this.widthOf(e);
         this.checkLiteral(e.value, this.targetWidth(e.target));
         this.assignTo([e.target], e.value, width, true);
         this.convert(width, want);
@@ -4998,7 +5114,7 @@ class Codegen {
         this.ins("lxi", "h", offset(label, fixed));
       return;
     }
-    const base = at.decl.at;
+    const base = this.absolute.get(at.decl);
     const distance = base === undefined || pointer ? null : base + fixed & 65535;
     const near = distance !== null && distance <= 3;
     if (terms.length === 1 && terms[0].unit === 1 && this.pairOf(terms[0].index) && !near) {
@@ -5797,7 +5913,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 09:53:39";
+var BUILD_TIME = "2026-12-28 10:23:05";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
