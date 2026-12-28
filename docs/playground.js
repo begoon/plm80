@@ -2967,6 +2967,8 @@ var RUNTIME_NEEDS = {
 class Usage {
   res;
   addressed = new Set;
+  usedIn = new Map;
+  outlives = new Set;
   byProc = new Map;
   constructor(program, res) {
     this.res = res;
@@ -2977,11 +2979,44 @@ class Usage {
       if (decl)
         this.addressed.add(decl);
     }
+    this.findCounters(program.items.filter((it) => it.kind !== "proc"), res.global);
+    for (const [proc, scope] of res.scopeOf)
+      this.findCounters(proc.body, scope);
     for (const [proc, scope] of res.scopeOf)
       this.byProc.set(proc, this.direct(proc.body, scope).touched);
   }
   isPrivate(d) {
     return d.at === undefined && d.based === undefined && !this.addressed.has(d);
+  }
+  isCounterOnly(d) {
+    return this.isPrivate(d) && !this.outlives.has(d);
+  }
+  findCounters(items, scope) {
+    const visit = (x, counters) => {
+      if (typeof x !== "object" || x === null)
+        return;
+      for (const d of this.declsOf(this.res.symOf.get(x))) {
+        if (!counters.has(d) || (this.usedIn.get(d) ?? scope) !== scope)
+          this.outlives.add(d);
+        this.usedIn.set(d, scope);
+      }
+      const s = x;
+      const counter = s.kind === "iter" ? this.declOf(scope.lookup(s.var)) : undefined;
+      if (s.kind === "iter" && counter) {
+        if ((this.usedIn.get(counter) ?? scope) !== scope)
+          this.outlives.add(counter);
+        this.usedIn.set(counter, scope);
+        visit(s.from, counters);
+        const inside = new Set(counters).add(counter);
+        for (const part of [s.to, s.step, s.body])
+          visit(part, inside);
+        return;
+      }
+      for (const [key, value] of Object.entries(x))
+        if (key !== "pos")
+          visit(value, counters);
+    };
+    visit(items, new Set);
   }
   loop(parts, scope) {
     const { touched, written, called } = this.direct(parts, scope);
@@ -2992,8 +3027,8 @@ class Usage {
           outside.add(d);
       }
     }
-    const simple = ![...nodes(parts)].some((n) => ["while", "iter", "label"].includes(n.kind));
-    return { simple, touched, written, outside };
+    const kinds = new Set([...nodes(parts)].map((n) => n.kind));
+    return { labels: kinds.has("label"), exits: kinds.has("goto") || kinds.has("return"), touched, written, outside };
   }
   callsBack(from, to) {
     const external = [...this.byProc.keys()].some((p) => p.at !== undefined && canReach(this.res, from, p));
@@ -3004,13 +3039,8 @@ class Usage {
     const touch = (sym) => {
       if (sym?.kind === "proc")
         called.add(sym.proc);
-      const decl = this.declOf(sym);
-      if (!decl)
-        return;
-      touched.add(decl);
-      const pointer = this.declOf(this.res.baseOf.get(decl));
-      if (pointer)
-        touched.add(pointer);
+      for (const d of this.declsOf(sym))
+        touched.add(d);
     };
     for (const node of nodes(items)) {
       touch(this.res.symOf.get(node));
@@ -3031,6 +3061,11 @@ class Usage {
       }
     }
     return { touched, written, called };
+  }
+  declsOf(sym) {
+    const decl = this.declOf(sym);
+    const pointer = decl && this.declOf(this.res.baseOf.get(decl));
+    return [decl, pointer].filter((d) => d !== undefined);
   }
   declOf(sym) {
     return sym?.kind === "var" || sym?.kind === "param" ? sym.decl : undefined;
@@ -3073,6 +3108,9 @@ class Codegen {
   usage;
   shared;
   reg = null;
+  loopRegs = new Map;
+  counters = new Set;
+  nestedCycles = 0;
   constructor(program, res, opts) {
     this.program = program;
     this.res = res;
@@ -3458,7 +3496,7 @@ class Codegen {
     this.ins("mov", "m", inBC ? "b" : "d");
   }
   emitIf(s) {
-    if (!s.else && s.then.kind === "goto" && !this.reg?.dirty) {
+    if (!s.else && s.then.kind === "goto" && !(this.reg?.dirty && this.reg.needed)) {
       this.condJump(s.cond, this.userLabel(s.then.label, s.then.pos), true);
       return;
     }
@@ -3478,7 +3516,7 @@ class Codegen {
     if (always === 0)
       return;
     const usage = this.usage.loop([s.cond, s.body], this.currentScope());
-    this.emitLoop(usage, null, () => {
+    this.emitLoop({ stmt: s, usage, counter: null, emit: () => {
       const body = this.fresh("loop");
       const test = this.fresh("while");
       if (always === null)
@@ -3487,59 +3525,84 @@ class Codegen {
       this.emitBody(s.body);
       this.label(test);
       this.condJump(s.cond, body, true);
-    });
+    } });
   }
-  emitLoop(usage, counter, loop) {
-    const attempt = (reg) => {
-      const start = this.out.length;
-      const inReg = reg !== null && counter?.sym.kind !== "proc" && counter?.sym.kind !== "label" && counter?.sym.decl === reg.decl;
-      if (counter && !inReg) {
-        this.evalExpr(counter.from, counter.width);
-        this.ins(counter.width === "byte" ? "sta" : "shld", this.labels.ofSym(counter.sym));
-      }
-      if (reg)
-        this.enterReg(reg, inReg ? counter.from : null);
-      const top = this.out.length;
-      loop();
-      const bottom = this.out.length;
-      this.spill();
-      this.reg = null;
-      const price = (from, to) => cost(this.optimize(this.out.slice(from, to)));
-      const before = price(start, top), body = price(top, bottom), after = price(bottom, this.out.length);
-      const bytes = before.bytes + body.bytes + after.bytes;
-      return before.cycles + after.cycles + ASSUMED_ITERATIONS * body.cycles + bytes;
-    };
-    const choices = [null, ...usage.simple ? this.regChoices(usage) : []];
-    if (choices.length === 1) {
-      attempt(null);
+  emitLoop(loop) {
+    const outer = this.reg;
+    const own = this.loopRegs.get(loop.stmt);
+    if (outer) {
+      this.cheapest(loop, own && own.decl !== outer.decl ? [outer, own] : [outer]);
       return;
     }
-    const { out, labelCounter, usedRuntime } = this;
-    let best = { price: Infinity, lines: out, labelCounter, usedRuntime };
+    const choices = own !== undefined ? [own] : [null, ...loop.usage.labels ? [] : this.regChoices(loop.usage)];
+    this.loopRegs.set(loop.stmt, this.cheapest(loop, choices));
+  }
+  cheapest(loop, choices) {
+    if (choices.length === 1) {
+      this.emitLoopWith(choices[0], loop);
+      return choices[0];
+    }
+    const { out, labelCounter, usedRuntime, nestedCycles } = this;
+    const start = { out, labelCounter, usedRuntime, nestedCycles };
+    let best = { price: Infinity, reg: null, state: start };
     for (const reg of choices) {
-      this.out = [];
-      this.labelCounter = labelCounter;
-      this.usedRuntime = new Set(usedRuntime);
-      const price = attempt(reg);
+      Object.assign(this, start, { out: [], usedRuntime: new Set(usedRuntime) });
+      const price = this.emitLoopWith(reg, loop);
       if (price < best.price) {
-        best = { price, lines: this.out, labelCounter: this.labelCounter, usedRuntime: this.usedRuntime };
+        const { out, labelCounter, usedRuntime, nestedCycles } = this;
+        best = { price, reg, state: { out, labelCounter, usedRuntime, nestedCycles } };
       }
     }
-    out.push(...best.lines);
-    this.out = out;
-    this.labelCounter = best.labelCounter;
-    this.usedRuntime = best.usedRuntime;
+    out.push(...best.state.out);
+    Object.assign(this, best.state, { out });
+    return best.reg;
+  }
+  emitLoopWith(reg, { counter, usage, emit }) {
+    const outer = this.reg, kept = outer !== null && reg === outer;
+    const evicted = outer !== null && !kept;
+    const onStack = evicted && !usage.exits && !usage.touched.has(outer.decl);
+    const start = this.out.length;
+    if (onStack)
+      this.ins("push", "b");
+    else if (evicted)
+      this.saveReg();
+    const inReg = reg !== null && counter !== null && counter.decl === reg.decl;
+    if (counter && !inReg) {
+      this.evalExpr(counter.from, counter.width);
+      this.ins(counter.width === "byte" ? "sta" : "shld", this.labels.ofDecl(counter.decl));
+    }
+    if (reg && (!kept || inReg))
+      this.enterReg(reg, inReg ? counter.from : null);
+    this.reg = reg;
+    const top = this.out.length, nestedBefore = this.nestedCycles;
+    this.nestedCycles = 0;
+    emit();
+    const bottom = this.out.length;
+    if (!kept) {
+      this.spill();
+      this.reg = outer;
+      if (onStack)
+        this.ins("pop", "b");
+      else if (outer)
+        this.enterReg(outer, null);
+    }
+    const price = (from, to) => cost(this.optimize(this.out.slice(from, to)));
+    const before = price(start, top), body = price(top, bottom), after = price(bottom, this.out.length);
+    const inside = ASSUMED_ITERATIONS * (body.cycles + this.nestedCycles);
+    this.nestedCycles = nestedBefore + inside - body.cycles;
+    return before.cycles + after.cycles + inside + before.bytes + body.bytes + after.bytes;
   }
   regChoices(usage) {
     return [...usage.touched].flatMap((decl) => {
       if (!this.usage.isPrivate(decl) || usage.outside.has(decl))
         return [];
       const { kind } = decl.type, dirty = usage.written.has(decl);
+      const needed = this.counters.has(decl) || !this.usage.isCounterOnly(decl);
       if (kind === "array" || kind === "struct")
         return [];
       if (kind !== "byte")
-        return [{ decl, width: "word", pair: true, dirty }];
-      return [false, true].map((pair) => ({ decl, width: "byte", pair, dirty }));
+        return [{ decl, width: "word", pair: true, dirty, needed }];
+      return [false, true].map((pair) => ({ decl, width: "byte", pair, dirty, needed }));
     });
   }
   enterReg(reg, value) {
@@ -3586,14 +3649,18 @@ class Codegen {
     const wraps = !(steady && to !== null && step !== null && to + step <= max);
     usage.touched.add(decl);
     usage.written.add(decl);
-    this.emitLoop(usage, { sym, from: s.from, width }, () => {
+    this.emitLoop({ stmt: s, usage, counter: { decl, from: s.from, width }, emit: () => {
       const body = this.fresh("iter");
       const test = this.fresh("itertest");
       const end = this.fresh("iterend");
       if (from === null || to === null || from > to)
         this.ins("jmp", test);
       this.label(body);
+      const nested = this.counters.has(decl);
+      this.counters.add(decl);
       this.emitBody(s.body);
+      if (!nested)
+        this.counters.delete(decl);
       this.stepCounter(sym, width, step, s.step, wraps ? end : null);
       this.label(test);
       if (to === max)
@@ -3601,7 +3668,7 @@ class Codegen {
       else
         this.testCounter(sym, width, to, s.to, body);
       this.label(end);
-    });
+    } });
   }
   stepCounter(sym, width, n, step, wrapped) {
     const reg = this.isRegSym(sym), label = this.labels.ofSym(sym);
@@ -4575,6 +4642,10 @@ class Codegen {
       this.ins("mvi", "c", hex8(n));
   }
   spill() {
+    if (this.reg?.dirty && this.reg.needed)
+      this.saveReg();
+  }
+  saveReg() {
     if (!this.reg?.dirty)
       return;
     const label = this.labels.ofDecl(this.reg.decl);
@@ -4922,7 +4993,7 @@ function compile(source, opts = {}) {
 }
 
 // docs/build-info.ts
-var BUILD_TIME = "2026-12-28 07:58:39";
+var BUILD_TIME = "2026-12-28 08:09:59";
 
 // docs/playground.ts
 var fetchExample = (f) => fetch(`examples/${f}`).then((r) => r.text());
